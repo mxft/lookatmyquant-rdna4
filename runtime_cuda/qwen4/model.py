@@ -3085,7 +3085,13 @@ def stream_qwen4_cuda(
     if draft_steps is None:
         draft_steps = getattr(drafter, "default_draft_steps", 2)
     sampled = temp > 0.0
-    generator = torch.Generator(device=model.device).manual_seed(seed) if sampled and seed is not None else None
+    if sampled:
+        generator = torch.Generator(device=model.device)
+        generator.manual_seed(
+            seed if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
+        )
+    else:
+        generator = None
     active_drafter = drafter if draft_steps > 0 else None
     wide = getattr(active_drafter, "needs_wide_hidden", False)
     d_kv = active_drafter.make_cache(max_seq=init_cap) if active_drafter is not None else None
