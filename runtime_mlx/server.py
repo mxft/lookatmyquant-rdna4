@@ -431,6 +431,8 @@ def anthropic_to_openai(req: dict) -> dict:
         oai["top_p"] = req["top_p"]
     if "top_k" in req:
         oai["top_k"] = req["top_k"]
+    if "presence_penalty" in req:
+        oai["presence_penalty"] = req["presence_penalty"]
     if "seed" in req:
         oai["seed"] = req["seed"]
     if "stream" in req:
@@ -581,7 +583,7 @@ def responses_to_openai(req: dict) -> dict:
         oai["max_tokens"] = req["max_output_tokens"]
     elif req.get("max_tokens") is not None:
         oai["max_tokens"] = req["max_tokens"]
-    for k in ("temperature", "top_p", "top_k", "stream", "cache_prompt", "seed"):
+    for k in ("temperature", "top_p", "top_k", "presence_penalty", "stream", "cache_prompt", "seed"):
         if k in req:
             oai[k] = req[k]
     if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
@@ -2124,6 +2126,8 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
+    p.add_argument("--presence-penalty", type=float, default=0.0,
+                   help="presence penalty in [-2, 2] when a request sets none (Qwen4 CUDA)")
     p.add_argument("--seed", type=int, help="sampling seed for Qwen4 or CUDA when a request sets none")
     p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
@@ -2160,6 +2164,7 @@ def serve(args: argparse.Namespace) -> int:
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
     if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0
             and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "top_k", 0) >= 0
+            and -2 <= getattr(args, "presence_penalty", 0.0) <= 2
             and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
             and getattr(args, "prompt_cache_gb", 20.0) >= 0
             and 1 <= max_batch <= 128 and prefill_step >= 64 and dspark_max_batch >= 0):

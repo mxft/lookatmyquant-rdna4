@@ -337,8 +337,8 @@ def prepare_multimodal_inputs(model, ids, images, *, max_length=None):
 
 
 def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=_MODEL_DRAFTER, draft_block_size=None,
-                  temperature=0., top_p=1., top_k=0, seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None,
-                  images=None, prepared_vision=None):
+                  temperature=0., top_p=1., top_k=0, presence_penalty=0., seed=None, stats_out=None, prompt_cache=None,
+                  prefill_chunk=None, images=None, prepared_vision=None):
     """Yield generated token IDs, including EOS. For Qwen4, pass image sources in placeholder order."""
     if model.target is None:
         raise RuntimeError("The CUDA model is closed")
@@ -377,6 +377,8 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("Temperature must be in [0, 2]")
     if type(top_p) not in (float, int) or not 0 <= top_p <= 1 or type(top_k) is not int or top_k < 0:
         raise ValueError("top_p must be in [0, 1] and top_k must be a nonnegative integer")
+    if type(presence_penalty) not in (float, int) or not -2 <= presence_penalty <= 2:
+        raise ValueError("presence_penalty must be in [-2, 2]")
     if model.engine != "qwen4" and (top_p != 1 or top_k):
         raise ValueError("--top-p and --top-k on CUDA require a Qwen4 model")
     if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
@@ -408,7 +410,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
 
         chunks = stream_qwen4_cuda(
             model.target, ids, max_tokens=max_tokens, temp=temperature, eos_ids=eos,
-            top_p=top_p, top_k=top_k, seed=seed,
+            top_p=top_p, top_k=top_k, presence_penalty=presence_penalty, seed=seed,
             drafter=drafter, draft_steps=draft_block_size, stats_out=stats, prefill_chunk=prefill_chunk,
             prompt_cache=prompt_cache, **visual,
         )

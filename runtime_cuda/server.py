@@ -156,12 +156,13 @@ class Engine:
             raise RequestError(400, "Temperature must be in [0, 2]")
         top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
         top_k = _number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True)
+        presence_penalty = _number(req, "presence_penalty", getattr(self.args, "presence_penalty", 0.0), low=-2, high=2)
         if not getattr(self, "is_qwen4", False) and (top_p != 1 or top_k):
             raise RequestError(400, "top_p and top_k on CUDA require a Qwen4 model")
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         return {
             "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,
-            "top_p": top_p, "top_k": top_k,
+            "top_p": top_p, "top_k": top_k, "presence_penalty": presence_penalty,
             "blocked_token": None if getattr(self, "is_qwen4", False) else (self.ids["thinking"] if hard_no_thinking else None),
             "tool_names": tool_names,
             "effort": effort,
@@ -183,6 +184,7 @@ class Engine:
             draft_block_size=self.draft_block_size, temperature=job["temperature"],
             seed=job["seed"],
             top_p=job.get("top_p", 1.0), top_k=job.get("top_k", 0),
+            presence_penalty=job.get("presence_penalty", 0.0),
         )
         if self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache

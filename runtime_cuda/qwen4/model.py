@@ -3095,6 +3095,7 @@ def stream_qwen4_cuda(
     temp: float = 0.0,
     top_p: float = 1.0,
     top_k: int = 0,
+    presence_penalty: float = 0.0,
     seed: int | None = None,
     eos_ids: set[int] | None = None,
     drafter: Qwen4DrafterCUDA | Qwen4NativeMTPCUDA | None = None,
@@ -3124,7 +3125,7 @@ def stream_qwen4_cuda(
         )
     else:
         generator = None
-    active_drafter = drafter if draft_steps > 0 else None
+    active_drafter = drafter if (draft_steps > 0 and presence_penalty == 0.0) else None
     wide = getattr(active_drafter, "needs_wide_hidden", False)
     d_kv = active_drafter.make_cache(max_seq=init_cap) if active_drafter is not None else None
     reused = 0
@@ -3173,7 +3174,17 @@ def stream_qwen4_cuda(
     if stats_out is not None:
         stats_out.update(prompt_cached_tokens=reused, prompt_s=prompt_s)
 
+    pen_vec = (
+        torch.zeros(model.config.vocab_size, dtype=logits.dtype, device=model.device)
+        if presence_penalty != 0.0
+        else None
+    )
+    seen_ids: set[int] = set()
+
     next_id = _sample_next(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, generator=generator)
+    if pen_vec is not None and next_id not in seen_ids:
+        seen_ids.add(next_id)
+        pen_vec[next_id] = presence_penalty
     if d_kv is not None:
         cache.ensure_verify_buffers(max_t=max(6, draft_steps + 1))
 
@@ -3199,7 +3210,11 @@ def stream_qwen4_cuda(
                     step_in, cache=cache, return_hidden=True,
                     use_cuda_graph=use_cg_t1,
                 )
-                next_id = _sample_next(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, generator=generator)
+                row_logits = logits[0, -1] - pen_vec if (pen_vec is not None and seen_ids) else logits[0, -1]
+                next_id = _sample_next(row_logits, temp=temp, top_p=top_p, top_k=top_k, generator=generator)
+                if pen_vec is not None and next_id not in seen_ids:
+                    seen_ids.add(next_id)
+                    pen_vec[next_id] = presence_penalty
                 h_cur = h_last[:, -1:, :].clone()
                 generated += 1
                 decode_tokens += 1
@@ -3324,6 +3339,6 @@ def stream_qwen4_cuda(
             d_kv._cg_map.clear()
         if len(prompt_ids) >= 1024:
             PackedQwen4MoE._slot_scratch.clear()
-        cache = d_kv = logits = h_cur = None
+        cache = d_kv = logits = h_cur = pen_vec = None
         if model.device.type == "cuda":
             torch.cuda.empty_cache()
