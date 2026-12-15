@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Any, BinaryIO
 
 import numpy as np
 
-from .codec import _pread_exact, decode_bf16_bytes_np
+from .codec import _pread_exact, _start_pagecache_warmer, decode_bf16_bytes_np
 
 
 _INDEX_DTYPES = {
@@ -26,6 +27,8 @@ class StreamingEmbedding:
     base_offset: int
     dtype: str
     local_rows: np.ndarray | None
+    _warm_stop: Event = field(default_factory=Event, repr=False, compare=False)
+    _warm_started: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def open_if_dense(cls, path: Path, meta: dict[str, Any]) -> StreamingEmbedding | None:
@@ -107,6 +110,13 @@ class StreamingEmbedding:
             decoded[i] = decode_bf16_bytes_np(raw) if self.dtype == "BF16" else np.frombuffer(raw, dtype="<f2")
         return decoded[inverse].reshape(*ids.shape, self.dim)
 
+    def start_prefetch(self) -> None:
+        if self._warm_started or self._warm_stop.is_set():
+            return
+        self._warm_started = True
+        _start_pagecache_warmer([(self.file.fileno(), self.base_offset, self.vocab_size * self.dim * 2)], self._warm_stop)
+
     def close(self) -> None:
+        self._warm_stop.set()
         self.file.close()
         self.local_rows = None

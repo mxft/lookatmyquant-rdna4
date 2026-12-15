@@ -13,7 +13,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import Any
 
 import numpy as np
@@ -392,6 +392,48 @@ def decode_bf16_bytes_np(raw: bytes) -> np.ndarray:
     return (u16 << np.uint32(16)).view(np.float32)
 
 
+def _start_pagecache_warmer(ranges: list[tuple[int, int, int]], stop_event: Event) -> None:
+    work: list[tuple[int, int, int]] = []
+    for fd, start, size in ranges:
+        if size < (4 << 20):
+            continue
+        try:
+            work.append((os.dup(fd), start, start + size))
+        except OSError:
+            pass
+    if not work:
+        return
+
+    def _worker() -> None:
+        chunk = 4 << 20
+        try:
+            for dfd, start, end in work:
+                if stop_event.is_set():
+                    break
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+                    try:
+                        os.posix_fadvise(dfd, start, end - start, os.POSIX_FADV_SEQUENTIAL)
+                    except OSError:
+                        pass
+                off = start
+                while off < end and not stop_event.is_set():
+                    try:
+                        data = os.pread(dfd, min(chunk, end - off), off)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    off += len(data)
+        finally:
+            for dfd, _, _ in work:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+
+    Thread(target=_worker, name="lamq-pagecache-warm", daemon=True).start()
+
+
 def _pread_exact(fd: int, size: int, offset: int) -> bytes:
     """Read exactly `size` bytes at `offset` via `os.pread` (handles short reads on large chunks)."""
     if size <= 0:
@@ -446,6 +488,9 @@ class PLETableReader:
         self.io_workers = max(1, int(io_workers))
         self._io_pool: ThreadPoolExecutor | None = None
         self._shard_fds: list[int] = []
+        self._warm_stop = Event()
+        self._warm_ranges: list[tuple[int, int, int]] = []
+        self._warm_started = False
         self.pinned_buckets: list[int] = []
         self.pinned_bytes = self.ram_hits = self.disk_reads = self.disk_bytes = 0
         try:
@@ -558,8 +603,25 @@ class PLETableReader:
                 self._pinned_mv[kb] = self._bin_mv[off : off + nbytes]
                 self.pinned_buckets.append(kb)
                 self.pinned_bytes += nbytes
+        if self.pinned_bytes > 0:
+            self._warm_ranges = [(self._idx_fd, 0, idx_size)]
+            for kb in self.pinned_buckets:
+                em = self.buckets[kb]
+                if em["fmt"] in ("mean", "zero"):
+                    continue
+                nbytes = int(em.get("nbytes", int(em.get("rows", 0)) * int(em.get("row_bytes", 0))))
+                if nbytes > 0:
+                    self._warm_ranges.append((self._bin_fd, int(em["byte_offset"]), nbytes))
+
+    def start_prefetch(self) -> None:
+        if self._warm_started or not self._warm_ranges or self._warm_stop.is_set():
+            return
+        self._warm_started = True
+        _start_pagecache_warmer(self._warm_ranges, self._warm_stop)
 
     def close(self) -> None:
+        if getattr(self, "_warm_stop", None) is not None:
+            self._warm_stop.set()
         if getattr(self, "_io_pool", None) is not None:
             self._io_pool.shutdown(wait=True)
             self._io_pool = None

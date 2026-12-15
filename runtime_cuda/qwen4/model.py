@@ -2300,6 +2300,10 @@ class Qwen4CUDAModel:
                 self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
 
                 self._close_files = weakref.finalize(self, opened.pop_all().close)
+                if self.embed._stream is not None:
+                    self.embed._stream.start_prefetch()
+                if self.ple_reader is not None:
+                    self.ple_reader.start_prefetch()
         finally:
             _ACTIVE_H2D_STAGER = prev_stager
             if stager is not None:
@@ -2991,7 +2995,29 @@ def _sample_next(
     *, generator: torch.Generator | None = None,
 ) -> int:
     if temp <= 0.0:
-        return int(logits.float().argmax().item())
+        return int(logits.argmax().item())
+    v = logits.shape[-1]
+    if (
+        logits.ndim == 1
+        and 0 < top_k < v - 1
+        and top_k <= 256
+        and torch.finfo(torch.float32).tiny <= temp <= torch.finfo(torch.float32).max
+    ):
+        vals, idx = logits.topk(top_k + 1, dim=-1, largest=True, sorted=True)
+        u_t = torch.rand((), dtype=torch.float32, device=logits.device, generator=generator)
+        vals_c = vals.float().cpu()
+        if float(vals_c[top_k - 1]) > float(vals_c[top_k]):
+            k_vals = vals_c[:top_k]
+            k_vals = k_vals - k_vals[0]
+            probs = F.softmax(k_vals / temp, dim=-1, dtype=torch.float32)
+            if 0.0 < top_p < 1.0:
+                probs = probs.masked_fill(probs.cumsum(dim=-1) - probs > top_p, 0.0)
+                probs = probs / probs.sum()
+            nz = probs > 0
+            cdf = probs[nz].cumsum(dim=-1)
+            cdf[-1] = 1.0
+            pick = int(torch.searchsorted(cdf, float(u_t.item()), right=True).item())
+            return int(idx[:top_k].cpu()[nz][pick].item())
     probs = _sampling_probs(logits, temp, top_p, top_k)
     return int(torch.multinomial(probs, 1, generator=generator).item())
 

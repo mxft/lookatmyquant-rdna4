@@ -137,7 +137,15 @@ __global__ void int8_row_gemv_t1_kernel(
         for (int r = 0; r < ROWS_PER_WAVE; ++r) acc[r] = 0.0f;
 
         for (int col = lane * 16; col < N; col += 512) {
-            float x_loc[16];
+            int4 wv[ROWS_PER_WAVE];
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WAVE; ++r) {
+                int row = row0 + r;
+                if (row < M) {
+                    wv[r] = load_nt_i4(w_i8 + static_cast<int64_t>(row) * N + col);
+                }
+            }
+            alignas(16) float x_loc[16];
             const float* xp;
             if constexpr (USE_LDS_X) {
                 xp = s_x + col;
@@ -156,10 +164,8 @@ __global__ void int8_row_gemv_t1_kernel(
             }
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WAVE; ++r) {
-                int row = row0 + r;
-                if (row < M) {
-                    int4 wv = load_nt_i4(w_i8 + static_cast<int64_t>(row) * N + col);
-                    acc[r] += dot16_i8_f32(wv, xp);
+                if (row0 + r < M) {
+                    acc[r] += dot16_i8_f32(wv[r], xp);
                 }
             }
         }
@@ -329,6 +335,146 @@ __global__ void int8_row_gemv_swiglu_t1_kernel(
                 float out = (g / (1.0f + __expf(-g))) * u;
                 y_bf16[row] = f32_to_bf16(out);
             }
+        }
+    }
+}
+
+// Full-row cooperative Wave32 INT8 GEMV: WPB waves sweep WPB*512 bytes/step contiguously
+// with batched NT loads and direct L0 activation reads (zero s_x LDS staging).
+template <int RPB, int WPB, bool SILU_HEAD>
+__global__ void int8_row_gemv_fullrow_t1_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const int8_t* __restrict__ w_i8,
+    const __half* __restrict__ scale,
+    uint16_t* __restrict__ y_bf16,
+    int M, int N, int silu_m, float inv_c
+) {
+    __shared__ float s_w[RPB][WPB];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * RPB;
+    if (row0 >= M) return;
+
+    float acc[RPB];
+    #pragma unroll
+    for (int r = 0; r < RPB; ++r) acc[r] = 0.0f;
+
+    for (int col = tid * 16; col < N; col += WPB * 512) {
+        int4 wv[RPB];
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            int row = row0 + r;
+            if (row < M) {
+                wv[r] = load_nt_i4(w_i8 + static_cast<int64_t>(row) * N + col);
+            }
+        }
+        const uint4 xv0 = *reinterpret_cast<const uint4*>(x_bf16 + col);
+        const uint4 xv1 = *reinterpret_cast<const uint4*>(x_bf16 + col + 8);
+        alignas(16) float x_loc[16];
+        x_loc[0]  = bf16_to_f32(xv0.x & 0xFFFFu); x_loc[1]  = bf16_to_f32(xv0.x >> 16);
+        x_loc[2]  = bf16_to_f32(xv0.y & 0xFFFFu); x_loc[3]  = bf16_to_f32(xv0.y >> 16);
+        x_loc[4]  = bf16_to_f32(xv0.z & 0xFFFFu); x_loc[5]  = bf16_to_f32(xv0.z >> 16);
+        x_loc[6]  = bf16_to_f32(xv0.w & 0xFFFFu); x_loc[7]  = bf16_to_f32(xv0.w >> 16);
+        x_loc[8]  = bf16_to_f32(xv1.x & 0xFFFFu); x_loc[9]  = bf16_to_f32(xv1.x >> 16);
+        x_loc[10] = bf16_to_f32(xv1.y & 0xFFFFu); x_loc[11] = bf16_to_f32(xv1.y >> 16);
+        x_loc[12] = bf16_to_f32(xv1.z & 0xFFFFu); x_loc[13] = bf16_to_f32(xv1.z >> 16);
+        x_loc[14] = bf16_to_f32(xv1.w & 0xFFFFu); x_loc[15] = bf16_to_f32(xv1.w >> 16);
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            if (row0 + r < M) {
+                acc[r] += dot16_i8_f32(wv[r], x_loc);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        float s = wave32_sum(acc[r]);
+        if (lane == 0) s_w[r][wid] = s;
+    }
+    __syncthreads();
+    if (tid < RPB) {
+        int row = row0 + tid;
+        if (row < M) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WPB; ++w) tot += s_w[tid][w];
+            float val = tot * __half2float(scale[row]);
+            if constexpr (SILU_HEAD) {
+                if (row < silu_m) {
+                    float z = val * inv_c;
+                    val = z / (1.0f + __expf(-z));
+                }
+            }
+            y_bf16[row] = f32_to_bf16(val);
+        }
+    }
+}
+
+template <int RPB>
+__global__ void int8_row_gemv_swiglu_fullrow_t1_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const int8_t* __restrict__ w_i8,
+    const __half* __restrict__ scale,
+    uint16_t* __restrict__ y_bf16,
+    int inter, int N
+) {
+    __shared__ float s_g[RPB][4];
+    __shared__ float s_u[RPB][4];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * RPB;
+    if (row0 >= inter) return;
+
+    float ga[RPB], ua[RPB];
+    #pragma unroll
+    for (int r = 0; r < RPB; ++r) { ga[r] = 0.0f; ua[r] = 0.0f; }
+
+    for (int col = tid * 16; col < N; col += 2048) {
+        int4 wg[RPB], wu[RPB];
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            int row = row0 + r;
+            if (row < inter) {
+                wg[r] = load_nt_i4(w_i8 + static_cast<int64_t>(row) * N + col);
+                wu[r] = load_nt_i4(w_i8 + static_cast<int64_t>(row + inter) * N + col);
+            }
+        }
+        const uint4 xv0 = *reinterpret_cast<const uint4*>(x_bf16 + col);
+        const uint4 xv1 = *reinterpret_cast<const uint4*>(x_bf16 + col + 8);
+        alignas(16) float x_loc[16];
+        x_loc[0]  = bf16_to_f32(xv0.x & 0xFFFFu); x_loc[1]  = bf16_to_f32(xv0.x >> 16);
+        x_loc[2]  = bf16_to_f32(xv0.y & 0xFFFFu); x_loc[3]  = bf16_to_f32(xv0.y >> 16);
+        x_loc[4]  = bf16_to_f32(xv0.z & 0xFFFFu); x_loc[5]  = bf16_to_f32(xv0.z >> 16);
+        x_loc[6]  = bf16_to_f32(xv0.w & 0xFFFFu); x_loc[7]  = bf16_to_f32(xv0.w >> 16);
+        x_loc[8]  = bf16_to_f32(xv1.x & 0xFFFFu); x_loc[9]  = bf16_to_f32(xv1.x >> 16);
+        x_loc[10] = bf16_to_f32(xv1.y & 0xFFFFu); x_loc[11] = bf16_to_f32(xv1.y >> 16);
+        x_loc[12] = bf16_to_f32(xv1.z & 0xFFFFu); x_loc[13] = bf16_to_f32(xv1.z >> 16);
+        x_loc[14] = bf16_to_f32(xv1.w & 0xFFFFu); x_loc[15] = bf16_to_f32(xv1.w >> 16);
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            if (row0 + r < inter) {
+                ga[r] += dot16_i8_f32(wg[r], x_loc);
+                ua[r] += dot16_i8_f32(wu[r], x_loc);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        float sg = wave32_sum(ga[r]);
+        float su = wave32_sum(ua[r]);
+        if (lane == 0) { s_g[r][wid] = sg; s_u[r][wid] = su; }
+    }
+    __syncthreads();
+    if (tid < RPB) {
+        int row = row0 + tid;
+        if (row < inter) {
+            float g = ((s_g[tid][0] + s_g[tid][1]) + (s_g[tid][2] + s_g[tid][3])) * __half2float(scale[row]);
+            float u = ((s_u[tid][0] + s_u[tid][1]) + (s_u[tid][2] + s_u[tid][3])) * __half2float(scale[row + inter]);
+            y_bf16[row] = f32_to_bf16((g / (1.0f + __expf(-g))) * u);
         }
     }
 }
@@ -2270,7 +2416,35 @@ torch::Tensor launch_int8_gemv(
     auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
 
     constexpr int WARPS = 4;
-    if (N == 512 && silu_m == 0) {
+    if (N >= 4096 && (N % 4096) == 0 && M <= 512) {
+        if (silu_m > 0) {
+            int8_row_gemv_fullrow_t1_kernel<1, 8, true><<<M, 256, 0, stream>>>(
+                xp, wp, sp, yp, M, N, silu_m, inv_c);
+        } else {
+            int8_row_gemv_fullrow_t1_kernel<1, 8, false><<<M, 256, 0, stream>>>(
+                xp, wp, sp, yp, M, N, 0, inv_c);
+        }
+    } else if (N >= 2048 && (N % 2048) == 0) {
+        if (M >= 1024) {
+            constexpr int RPB = 4;
+            int grid = (M + RPB - 1) / RPB;
+            if (silu_m > 0) {
+                int8_row_gemv_fullrow_t1_kernel<RPB, 4, true><<<grid, 128, 0, stream>>>(
+                    xp, wp, sp, yp, M, N, silu_m, inv_c);
+            } else {
+                int8_row_gemv_fullrow_t1_kernel<RPB, 4, false><<<grid, 128, 0, stream>>>(
+                    xp, wp, sp, yp, M, N, 0, inv_c);
+            }
+        } else {
+            if (silu_m > 0) {
+                int8_row_gemv_fullrow_t1_kernel<1, 4, true><<<M, 128, 0, stream>>>(
+                    xp, wp, sp, yp, M, N, silu_m, inv_c);
+            } else {
+                int8_row_gemv_fullrow_t1_kernel<1, 4, false><<<M, 128, 0, stream>>>(
+                    xp, wp, sp, yp, M, N, 0, inv_c);
+            }
+        }
+    } else if (N == 512 && silu_m == 0) {
         // N=512 is only 1 KB of bf16 -> hits 32 KB L0 cache directly with ZERO LDS barrier!
         constexpr int RPW = 4;
         int grid = (M + WARPS * RPW - 1) / (WARPS * RPW);
@@ -2324,15 +2498,19 @@ torch::Tensor launch_int8_gemv_swiglu(torch::Tensor x, torch::Tensor w_i8, torch
     int N = w_i8.size(1);
     auto y = torch::empty({1, inter}, x.options());
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
+    const auto* wp = w_i8.data_ptr<int8_t>();
+    const auto* sp = reinterpret_cast<const __half*>(scale.data_ptr());
+    auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
+    if (N >= 2048 && (N % 2048) == 0) {
+        int8_row_gemv_swiglu_fullrow_t1_kernel<1><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
+        return y;
+    }
     constexpr int WARPS = 4;
     constexpr int RPW = 1;
     int grid = (inter + WARPS * RPW - 1) / (WARPS * RPW);
     int8_row_gemv_swiglu_t1_kernel<WARPS, RPW><<<grid, WARPS * 32, N * sizeof(float), stream>>>(
-        reinterpret_cast<const uint16_t*>(x.data_ptr()),
-        w_i8.data_ptr<int8_t>(),
-        reinterpret_cast<const __half*>(scale.data_ptr()),
-        reinterpret_cast<uint16_t*>(y.data_ptr()),
-        inter, N);
+        xp, wp, sp, yp, inter, N);
     return y;
 }
 
