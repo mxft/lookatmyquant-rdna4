@@ -1304,14 +1304,19 @@ class Qwen4Cache:
                 self.qsa_k_raw[li] = torch.zeros((self.batch_size, self.raw_ring, cfg.indexer_head_dim), dtype=torch.bfloat16, device=self.device)
                 self.qsa_k_cmp[li] = torch.zeros((self.batch_size, n_grp, cfg.indexer_head_dim), dtype=torch.bfloat16, device=self.device)
 
-        # Captures share the static KV and recurrent buffers.
+        # Captures share the static KV and recurrent buffers; pool rotates whenever graphs are cleared.
         self._cg_map: dict[tuple, tuple[Any, dict[str, torch.Tensor]]] = {}
+        self._cg_pool: Any = None
         # Per-step speculative verify history buffers (allocated lazily by ensure_verify_buffers)
         self.verify_hist_cap: int = 0
         self.gdn_conv_hist: dict[int, torch.Tensor] = {}
         self.gdn_rec_hist: dict[int, torch.Tensor] = {}
         self.ple_conv_hist: dict[int, torch.Tensor] = {}
         self.qsa_verify_raw: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def clear_graphs(self) -> None:
+        self._cg_map.clear()
+        self._cg_pool = None
 
     def _raw_key_width(self, with_rope):
         rot_dim = int(self.cfg.head_dim * self.cfg.partial_rotary_factor)
@@ -1338,7 +1343,7 @@ class Qwen4Cache:
             if self.verify_hist_cap:
                 self.qsa_verify_raw[li] = (torch.empty_like(ring), ring.new_empty((self.batch_size, self.verify_hist_cap, width)))
         self.qsa_mrope = enabled
-        self._cg_map.clear()  # captured kernels reference the old raw-key allocations
+        self.clear_graphs()  # captured kernels reference the old raw-key allocations
 
     def clear(self) -> None:
         self._set_qsa_mrope(False)
@@ -1361,7 +1366,7 @@ class Qwen4Cache:
             self.ple_conv_hist[li] = torch.zeros((self.verify_hist_cap, v.shape[1], v.shape[2]), dtype=v.dtype, device=v.device)
         for li, ring in self.qsa_k_raw.items():
             self.qsa_verify_raw[li] = (torch.empty_like(ring), ring.new_empty((self.batch_size, self.verify_hist_cap, ring.shape[-1])))
-        self._cg_map.clear()
+        self.clear_graphs()
 
     def rollback_verify(
         self,
@@ -1405,7 +1410,7 @@ class Qwen4Cache:
         if self.uses_uva_host:
             # Triton may still be writing the pinned allocations that grow() reads and replaces.
             torch.cuda.current_stream(self.device).synchronize()
-        self._cg_map.clear()
+        self.clear_graphs()
 
         def grow(buffers, axis, size):
             for li, old in buffers.items():
@@ -2290,7 +2295,6 @@ class Qwen4CUDAModel:
                 rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
                 self.inv_freq = (1.0 / (self.config.rope_theta ** (torch.arange(0, rot_dim, 2, dtype=torch.float32) / rot_dim))).to(self.device)
                 self._rope_len = 0
-                self._cg_pool = torch.cuda.graph_pool_handle() if self.device.type == "cuda" else None
                 self.cos_table: torch.Tensor = torch.empty(0, device=self.device)
                 self.sin_table: torch.Tensor = torch.empty(0, device=self.device)
                 self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
@@ -2562,9 +2566,11 @@ class Qwen4CUDAModel:
                 torch.cuda.synchronize(self.device)
                 cache.restore_state(snap)
 
+                if cache._cg_pool is None:
+                    cache._cg_pool = torch.cuda.graph_pool_handle()
                 g = torch.cuda.CUDAGraph()
                 s_cap.wait_stream(torch.cuda.current_stream(self.device))
-                with torch.cuda.graph(g, pool=self._cg_pool, stream=s_cap):
+                with torch.cuda.graph(g, pool=cache._cg_pool, stream=s_cap):
                     lg_out, hf_out = self._run_core_body(
                         io["x_emb"], ple_in, cache,
                         start_pos=start_pos, pos_t=io["pos_t"],
@@ -3282,8 +3288,10 @@ def stream_qwen4_cuda(
             })
     finally:
         if cache is not None:
-            cache._cg_map.clear()
-        if d_kv is not None and hasattr(d_kv, "_cg_map"):
+            cache.clear_graphs()
+        if d_kv is not None and hasattr(d_kv, "clear_graphs"):
+            d_kv.clear_graphs()
+        elif d_kv is not None and hasattr(d_kv, "_cg_map"):
             d_kv._cg_map.clear()
         if len(prompt_ids) >= 8192:
             PackedQwen4MoE._slot_scratch.clear()
