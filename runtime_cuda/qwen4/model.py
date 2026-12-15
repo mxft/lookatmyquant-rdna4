@@ -3166,6 +3166,9 @@ def stream_qwen4_cuda(
     del image_embeds, position_ids_3d
     if model.device.type == "cuda":
         torch.cuda.synchronize(model.device)
+        if len(prompt_ids) - reused >= 1024:
+            PackedQwen4MoE._slot_scratch.clear()
+            torch.cuda.empty_cache()
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
         stats_out.update(prompt_cached_tokens=reused, prompt_s=prompt_s)
@@ -3319,5 +3322,8 @@ def stream_qwen4_cuda(
             d_kv.clear_graphs()
         elif d_kv is not None and hasattr(d_kv, "_cg_map"):
             d_kv._cg_map.clear()
-        if len(prompt_ids) >= 8192:
+        if len(prompt_ids) >= 1024:
             PackedQwen4MoE._slot_scratch.clear()
+        cache = d_kv = logits = h_cur = None
+        if model.device.type == "cuda":
+            torch.cuda.empty_cache()
