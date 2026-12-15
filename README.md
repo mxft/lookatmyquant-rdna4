@@ -1,6 +1,6 @@
 # LookAtMyQuant
 
-LookAtMyQuant is a quantization compiler and multi-platform runtime for Apple Silicon (MLX), NVIDIA GPUs (CUDA), and iOS/macOS (Swift). The compiler measures how much compressing each stored piece of a model hurts its output — measured by Kullback–Leibler (KL) divergence from the full-precision model — then picks a code for each piece so the whole model fits a size budget with the least damage. On Gemma 4 E2B, this cuts KL divergence 12× below `Q4_K_M` at the same file size; across larger models, it fits a 26.4B mixture-of-experts (MoE) model into 3.9 GB of phone memory, drives bit-exact 4-bit speculative decoding past 368 tok/s on an Apple M5 Max and 1,175 tok/s on an H100, and runs 0.39–4.5 GB local deception monitors.
+LookAtMyQuant is a quantization compiler and multi-platform runtime for Apple Silicon (MLX), NVIDIA GPUs (CUDA), AMD RDNA 4 GPUs (ROCm/HIP), and iOS/macOS (Swift). The compiler measures how much compressing each stored piece of a model hurts its output — measured by Kullback–Leibler (KL) divergence from the full-precision model — then picks a code for each piece so the whole model fits a size budget with the least damage. On Gemma 4 E2B, this cuts KL divergence 12× below `Q4_K_M` at the same file size; across larger models, it fits a 26.4B mixture-of-experts (MoE) model into 3.9 GB of phone memory, drives bit-exact 4-bit speculative decoding past 368 tok/s on an Apple M5 Max and 1,175 tok/s on an H100, and runs 0.39–4.5 GB local deception monitors.
 
 The papers, methods, and full results live at [lookatmyquant.com](https://lookatmyquant.com/): [LookAtMyQuant compiler](https://lookatmyquant.com/compiler/), [LookAtMyQuant 2](https://lookatmyquant.com/2/), [Encyclopedia of LLM homologies](https://encyclopedia.lookatmyquant.com/), [Sovereign](https://lookatmyquant.com/sovereign/), and [Sentinel](https://lookatmyquant.com/sentinel/). All published checkpoints are on [Hugging Face](https://huggingface.co/shinmegamiboson). The code is under the MIT license.
 
@@ -234,6 +234,60 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cud
 ```
 
 For Inkling-2-Mini, Triton handles ordinary generation, `NVFP4` experts, `--codec latin`, and compressed/offloaded global KV caches; the native CUDA engine adds DSpark speculative decoding on trellis packs. On Triton, `lamq` defaults to `--global-kv auto`. Each request keeps FP16 when its cache leaves at least 1.5 GiB of GPU memory for execution. Long contexts on 16 GB GPUs can trigger two-tier `k2v1` automatically. To choose a format explicitly, pass `--global-kv fp16`, `--global-kv k2v1`, or `--global-kv q8_0`. For contexts up to 500K tokens, the two-tier cache keeps compressed `K2V1` (~1.55 GiB at 500K) and a 4,096-slot `Q8_0` LRU cache (68 MiB, 4 pinned sinks) in VRAM, stores full exact `Q8_0` (8.1 GiB at 500K) in pinned host RAM, streams exact `Q8_0` slabs overlapped with compute during prefill (temporarily offloading `K2V1` when VRAM is tight), and prefetches misses two layers ahead on a dedicated copy stream. Also supports `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, `lm2_1`, and `LAMQ_CUDA_KV_VRAM_CELLS`. For `turbo4-packed-1` packs, `runtime_cuda/turbo4/` loads the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`) automatically with CUDA graphs. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
+
+### AMD RDNA 4 / ROCm GPUs (RX 9070 XT, `gfx1201`)
+
+This fork adds native AMD RDNA 4 (`gfx1201`) support to `runtime_cuda` via Wave32 HIP kernels, `gfx12` hardware WMMA, and Infinity-Cache-aware prefill/load pipelines — verified on an **AMD Radeon RX 9070 XT (16 GB VRAM, 64 CUs / 32 WGPs, 64 MB L3 Infinity Cache)** running PyTorch ROCm under WSL2 (Ubuntu 24.04).
+
+#### Measured RX 9070 XT performance (`Qwen4-35B-A3B-LookAtMyQuant-11.8GB`, 202,067-token prompt)
+
+| Metric | Stock ROCm / Baseline | RDNA 4 Optimized | Speedup |
+|---|---:|---:|---:|
+| **202k cold prefill (`q4_0` KV)** | 497.7 s (406 tok/s) | **48.2–55.9 s (3,615–4,192 tok/s)** | **8.9×–10.3×** |
+| **202k warm decode** | 58.6 tok/s | **68.2–69.3 tok/s** | **1.18×** |
+| **Short-context decode (MTP `draft_steps=3`)** | ~29.7 tok/s (unpatched) | **up to 86.1 tok/s** | **2.9×** |
+| **Model load (warm page cache)** | 46.7–50.1 s | **3.6–4.5 s** | **~11×–13×** |
+
+#### How and why it works on RDNA 4
+
+Stock `runtime_cuda` assumes NVIDIA Warp32/CUDA-graph behavior, fast Triton indirect gathers, and CUDA's internal pageable H2D staging. On RDNA 4 (`gfx1201`) + ROCm/WSL2, several of those paths either fail or hit severe performance cliffs. This fork resolves each one directly for `gfx1201`:
+
+1. **Native Wave32 HIP kernel suite (`runtime_cuda/qwen4/hip_kernels.py`):**
+   - Replaces Triton scalar/split-K bottlenecks with hand-tuned Wave32 HIP kernels: 128-bit vectorized INT8 GEMV (with fused SwiGLU and HC `silu(x/C)`), LDS-cached periodic trellis MoE GEMV (loading the 8 KB LUT and activation once per workgroup), fused MoE `SwiGLU + FWHT-512`, `qwen4_rmsnorm` (128/256/2048), `hc_combine`, `gdn_prefill_prep`, `qwen4_rmsnorm_gated128`, Q4/Q8 KV writes, dense/sparse QSA attention, and a GIL-free C++ MoE chunk planner (`plan_moe_chunks_cpp`).
+   - Compiled `.so` binaries are SHA256-stamped against source + flags and loaded directly via `importlib`, avoiding `hipify`/`ninja` checks on every startup.
+2. **`gfx1201` Wave32 WMMA QSA sparse attention (`qsa_sparse_wmma_kernel`):**
+   - Triton AMD scalarizes 2D indirect KV gathers (`k_buf[top_g, d]`), making sparse QSA attention ~18× slower than hardware limits.
+   - Our HIP kernel uses RDNA 4's native `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12` instruction: 128 threads cooperatively unpack each 16-token Q4/Q8 tile **once** (1 quantization block = 32 dims/thread) instead of redundantly across 8 GQA query heads, reuse LDS via a `union` (`14.3 KB` total for high WGP occupancy), overlap `V` global loads with `Q@K^T`, and pass `WMMA_1`'s output fragment straight into `WMMA_2(P, V^T)` with zero register shuffle (cutting 10-layer `T=4096` QSA sparse attention from 373.6 ms → **177.2 ms**, `cos = 1.000000`).
+3. **Infinity-Cache-sized Grouped MoE & Chunkwise WY GatedDeltaNet prefill (`model.py`, `triton_kernels.py`):**
+   - **MoE prefill:** Batched HIP trellis dequantization (`dequant_trellis_batch`, `B_EXP=8` → 32 MiB) keeps dequantized BF16 expert weights resident inside the RX 9070 XT's **64 MB L3 Infinity Cache** so rocBLAS WMMA `bmm` reads straight from L3 without DRAM spill, paired with zero-atomic vectorized scatter/reduce (`moe_scatter_slots_bf16` + `moe_reduce_k_bf16_add`).
+   - **GatedDeltaNet prefill:** Replaces the 4,096-step sequential recurrence with an Infinity-Cache-tiled 3-stage Chunkwise WY Triton pipeline (`T_sub=512, C=32`, 29.4 MB reusable scratch) using exact FP32 forward-substitution triangular inversion and BF16 intermediates so correlated long-context prompts never overflow FP16 (`cos = 0.999999`, cutting 30-layer GDN recurrence ~2×).
+   - **Dense & Layer-1 PLE repacking + async CPU prefetch:** Repacks `lm6`/`lm8`/`fp16` dense projections — including Layer 1's `ple.key_proj` + `ple.value_proj` — to symmetric INT8 at load time, overlaps CPU token/PLE n-gram lookups with GPU execution via a single-worker `ThreadPoolExecutor`, and auto-sizes prefill chunks (`4096 / 2048 / 1024`) from free VRAM.
+4. **ROCm Inkling fixes, HIP graph pool sharing, and fast loading (`inkling/`, `codec.py`, `model.py`, `mtp.py`):**
+   - Ships RX 9070 XT tuning metadata (`runtime_cuda/inkling/tuning/amd-radeon-rx-9070-xt_sm120_32sm.json`) and ROCm-safe fixes in `conv.py`, `gemv.py`, `rht.py`, and `tuning.py`.
+   - Shares a single `torch.cuda.graph_pool_handle()` across `Qwen4CUDAModel` and `Qwen4NativeMTPCUDA` and clears per-turn graph maps so HIP graph captures do not leak ~250 MB/turn on WSL2 DXG.
+   - Replaces `PLETableReader`'s 6.3 GB Python `bytearray` → `bytes` double-copy with zero-copy `mmap` (`19.5 s → 1 ms`, saving ~6.3 GB RAM), and stages weight transfers through a load-scoped double-buffered 64 MB pinned bounce buffer (`17.44 GB/s` vs `0.44 GB/s` unpinned on WSL2 DXG) overlapped with `posix_fadvise` prefetching.
+
+#### Running on RDNA 4 (ROCm / WSL2)
+
+Export the ROCm/gfx1201 environment variables (setting `LAMQ_QWEN4_HOST_KV_STAGED=1` on WSL2 where UVA mapped host memory is unavailable):
+
+```bash
+export HSA_ENABLE_DXG_DETECTION=1
+export PYTORCH_ROCM_ARCH=gfx1201
+export LAMQ_QWEN4_HOST_KV_STAGED=1
+
+# Interactive chat or generation (11.8 GB fits 200k+ context in 16 GB VRAM via auto q4_0 KV)
+lamq chat /path/to/Qwen4-35B-A3B-LookAtMyQuant-11.8GB \
+    --device cuda --global-kv auto --ple-ram-mb 8192 --no-mtp --stats
+
+# With native 3-bit MTP speculative drafter
+lamq generate /path/to/Qwen4-35B-A3B-LookAtMyQuant-11.8GB \
+    --device cuda --global-kv auto --ple-ram-mb 8192 \
+    --drafter /path/to/Qwen4-35B-A3B-LookAtMyQuant-mtp \
+    -p "What is 17 * 23? Show the steps." --stats
+```
+
+On Windows + WSL2, [`scripts/run_qwen4.ps1`](scripts/run_qwen4.ps1) wraps these flags directly from PowerShell (`.\scripts\run_qwen4.ps1 -Command chat -Stats`, or add `-WithMtp`). For fast cold-disk loading, place the model directory (or WSL2 `ext4.vhdx`) on an NVMe drive rather than SATA.
 
 ### iOS and macOS Swift (`runtime_swift`)
 
