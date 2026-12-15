@@ -54,7 +54,7 @@ if HAS_TRITON:
         # ATen divides by a CPU scalar using its FP32 reciprocal. Its tensor/tensor
         # division uses FP32 division. Substituting a reciprocal there can change ties.
         scale = tl.maximum(amax, 1e-8, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
-        q = tl.extra.cuda.libdevice.rint(tl.div_rn(x, scale))
+        q = tl.extra.libdevice.rint(tl.div_rn(x, scale))
         return tl.clamp(q, -127.0, 127.0, propagate_nan=tl.PropagateNan.ALL).to(tl.int8), scale.to(tl.float16)
 
     @triton.jit(do_not_specialize=["start_pos"])
@@ -634,6 +634,167 @@ if HAS_TRITON:
 
         tl.store(s_base + tile_off, S_tile, mask=tile_ok)
 
+    @triton.jit
+    def _q4_dn_wy_prep_kernel(
+        k_ptr, v_ptr, beta_ptr, dec_ptr,
+        W_ptr, U_ptr, Ks_ptr, g_ptr, g_last_ptr,
+        T,
+        N_KH: tl.constexpr,
+        N_VH: tl.constexpr,
+        REP: tl.constexpr,
+        D: tl.constexpr,
+        C: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        cid = tl.program_id(1)
+        h = bh % N_VH
+        b = bh // N_VH
+        kh = h // REP
+        nc = tl.cdiv(T, C)
+
+        c_offs = tl.arange(0, C)
+        d_offs = tl.arange(0, D)
+        t_idx = cid * C + c_offs
+        t_ok = t_idx < T
+        row64 = b.to(tl.int64) * T + t_idx
+
+        k = tl.load(
+            k_ptr + (row64 * N_KH + kh)[:, None] * D + d_offs[None, :],
+            mask=t_ok[:, None], other=0.0,
+        ).to(tl.float32)
+        v = tl.load(
+            v_ptr + (row64 * N_VH + h)[:, None] * D + d_offs[None, :],
+            mask=t_ok[:, None], other=0.0,
+        ).to(tl.float32)
+        beta = tl.load(beta_ptr + row64 * N_VH + h, mask=t_ok, other=0.0).to(tl.float32)
+        dec = tl.load(dec_ptr + row64 * N_VH + h, mask=t_ok, other=1.0).to(tl.float32)
+
+        log_dec = tl.log(tl.maximum(dec, 1e-12))
+        g = tl.cumsum(log_dec, axis=0)
+        g_last = tl.sum(log_dec, axis=0)
+
+        g_base = (bh.to(tl.int64) * nc + cid) * C
+        tl.store(g_ptr + g_base + c_offs, g)
+        tl.store(g_last_ptr + bh.to(tl.int64) * nc + cid, g_last)
+
+        # Compute strictly lower-triangular L in FP32 and invert (I + L) via exact
+        # forward substitution (O(1) intermediates, zero overflow/cancellation on correlated keys).
+        k_bf = k.to(tl.bfloat16)
+        kk = tl.dot(k_bf, tl.trans(k_bf), out_dtype=tl.float32)
+        strict_lower = c_offs[:, None] > c_offs[None, :]
+        g_diff = tl.where(strict_lower, g[:, None] - g[None, :], 0.0)
+        L = tl.where(strict_lower, beta[:, None] * tl.exp(g_diff) * kk, 0.0)
+
+        A = tl.where(c_offs[:, None] == c_offs[None, :], 1.0, 0.0)
+        for i in range(1, C):
+            row_mask = (c_offs == i)[:, None]
+            l_row = tl.sum(tl.where(row_mask, L, 0.0), axis=0)
+            new_row = -tl.sum(l_row[:, None] * A, axis=0)
+            new_row = tl.where(c_offs < i, new_row, tl.where(c_offs == i, 1.0, 0.0))
+            A = tl.where(row_mask, new_row[None, :], A)
+
+        A_bf = A.to(tl.bfloat16)
+        bk_g = (k * (beta * tl.exp(g))[:, None]).to(tl.bfloat16)
+        bv = (v * beta[:, None]).to(tl.bfloat16)
+        W = tl.dot(A_bf, bk_g, out_dtype=tl.float32).to(tl.bfloat16)
+        U = tl.dot(A_bf, bv, out_dtype=tl.float32).to(tl.bfloat16)
+        Ks = (k * tl.exp(g_last - g)[:, None]).to(tl.bfloat16)
+
+        wu_base = (bh.to(tl.int64) * nc + cid) * C * D
+        tl.store(W_ptr + wu_base + c_offs[:, None] * D + d_offs[None, :], W)
+        tl.store(U_ptr + wu_base + c_offs[:, None] * D + d_offs[None, :], U)
+        tl.store(Ks_ptr + wu_base + c_offs[:, None] * D + d_offs[None, :], Ks)
+
+    @triton.jit
+    def _q4_dn_wy_recur_kernel(
+        W_ptr, U_ptr, Ks_ptr, g_last_ptr,
+        S_ptr, H_ptr, Vnew_ptr,
+        NC,
+        D: tl.constexpr,
+        C: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        vid = tl.program_id(1)
+        c_offs = tl.arange(0, C)
+        d_offs = tl.arange(0, D)
+        v_offs = vid * BLOCK_V + tl.arange(0, BLOCK_V)
+
+        s_base = S_ptr + bh.to(tl.int64) * (D * D)
+        S = tl.load(s_base + d_offs[:, None] * D + v_offs[None, :]).to(tl.float32)
+
+        for cid in range(0, NC):
+            wu_base = (bh.to(tl.int64) * NC + cid) * C * D
+            h_base = (bh.to(tl.int64) * NC + cid) * D * D
+
+            S_h = S.to(tl.bfloat16)
+            tl.store(H_ptr + h_base + d_offs[:, None] * D + v_offs[None, :], S_h)
+
+            W = tl.load(W_ptr + wu_base + c_offs[:, None] * D + d_offs[None, :])
+            U = tl.load(U_ptr + wu_base + c_offs[:, None] * D + v_offs[None, :]).to(tl.float32)
+            Ks = tl.load(Ks_ptr + wu_base + c_offs[:, None] * D + d_offs[None, :])
+            g_last = tl.load(g_last_ptr + bh.to(tl.int64) * NC + cid)
+
+            v_new = (U - tl.dot(W, S_h, out_dtype=tl.float32)).to(tl.bfloat16)
+            tl.store(Vnew_ptr + wu_base + c_offs[:, None] * D + v_offs[None, :], v_new)
+
+            S = S * tl.exp(g_last) + tl.dot(tl.trans(Ks), v_new, out_dtype=tl.float32)
+
+        tl.store(s_base + d_offs[:, None] * D + v_offs[None, :], S)
+
+    @triton.jit
+    def _q4_dn_wy_out_kernel(
+        q_ptr, k_ptr, g_ptr, H_ptr, Vnew_ptr, out_ptr,
+        T,
+        N_KH: tl.constexpr,
+        N_VH: tl.constexpr,
+        REP: tl.constexpr,
+        D: tl.constexpr,
+        C: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        cid = tl.program_id(1)
+        h = bh % N_VH
+        b = bh // N_VH
+        kh = h // REP
+        nc = tl.cdiv(T, C)
+
+        c_offs = tl.arange(0, C)
+        d_offs = tl.arange(0, D)
+        t_idx = cid * C + c_offs
+        t_ok = t_idx < T
+        row64 = b.to(tl.int64) * T + t_idx
+        wu_base = (bh.to(tl.int64) * nc + cid) * C * D
+        h_base = (bh.to(tl.int64) * nc + cid) * D * D
+        g_base = (bh.to(tl.int64) * nc + cid) * C
+
+        q = tl.load(
+            q_ptr + (row64 * N_KH + kh)[:, None] * D + d_offs[None, :],
+            mask=t_ok[:, None], other=0.0,
+        ).to(tl.float32)
+        k = tl.load(
+            k_ptr + (row64 * N_KH + kh)[:, None] * D + d_offs[None, :],
+            mask=t_ok[:, None], other=0.0,
+        ).to(tl.float32)
+        g = tl.load(g_ptr + g_base + c_offs)
+        H = tl.load(H_ptr + h_base + d_offs[:, None] * D + d_offs[None, :])
+        v_new = tl.load(Vnew_ptr + wu_base + c_offs[:, None] * D + d_offs[None, :])
+
+        q_g = (q * tl.exp(g)[:, None]).to(tl.bfloat16)
+        o_inter = tl.dot(q_g, H, out_dtype=tl.float32)
+
+        causal = c_offs[:, None] >= c_offs[None, :]
+        qk = tl.dot(q.to(tl.bfloat16), tl.trans(k.to(tl.bfloat16)), out_dtype=tl.float32)
+        g_diff = tl.where(causal, g[:, None] - g[None, :], 0.0)
+        qk_m = tl.where(causal, qk * tl.exp(g_diff), 0.0).to(tl.bfloat16)
+        o_tot = o_inter + tl.dot(qk_m, v_new, out_dtype=tl.float32)
+
+        tl.store(
+            out_ptr + (row64 * N_VH + h)[:, None] * D + d_offs[None, :],
+            o_tot.to(tl.bfloat16),
+            mask=t_ok[:, None],
+        )
+
     # -----------------------------------------------------------------------
     # Fused QSA sparse-gather attention over BF16 / q8_0 / q4_0 KV
     # -----------------------------------------------------------------------
@@ -717,8 +878,13 @@ if HAS_TRITON:
     ):
         (q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, k_ring, v_ring, ks_ring, vs_ring,
          topg_ptr, pos_ptr, tail_ptr, valid_ptr) = inputs
-        ((sqb, sqh, sqt, sqd), (skb, skh, skn, skd), (svb, svh, svn, svd),
-         (sksb, sksh, sksn, sksd), (svsb, svsh, svsn, svsd), (sgb, sgt, sgg)) = strides
+        sq, sk, sv, sks, svs, sg = strides
+        sqb, sqh, sqt, sqd = sq
+        skb, skh, skn, skd = sk
+        svb, svh, svn, svd = sv
+        sksb, sksh, sksn, sksd = sks
+        svsb, svsh, svsn, svsd = svs
+        sgb, sgt, sgg = sg
         b = pid // H_KV
         hk = pid - b * H_KV
         b64 = b.to(tl.int64)
@@ -851,8 +1017,14 @@ if HAS_TRITON:
         HEADS: tl.constexpr, PRECISION: tl.constexpr, SELECTION: tl.constexpr, RING: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
         pid, t = tl.program_id(0), tl.program_id(1)
-        _, l_i, acc = _q4_qsa_attn_tiles(inputs, strides, scale, G, CAP, T, ring_min_pos, pid, t, 0,
-                                         *HEADS, *PRECISION, *SELECTION, *RING, 1, BLOCK_N)
+        _, l_i, acc = _q4_qsa_attn_tiles(
+            inputs, strides, scale, G, CAP, T, ring_min_pos, pid, t, 0,
+            HEADS[0], HEADS[1], HEADS[2], HEADS[3], HEADS[4],
+            PRECISION[0], PRECISION[1], PRECISION[2],
+            SELECTION[0], SELECTION[1], SELECTION[2], SELECTION[3],
+            RING[0], RING[1], RING[2], RING[3],
+            1, BLOCK_N,
+        )
         out = acc / tl.where(l_i > 0.0, l_i, 1.0)[:, None]
         _q4_qsa_store(out_ptr, out, pid, t, T, HEADS)
 
@@ -863,8 +1035,14 @@ if HAS_TRITON:
         NUM_SPLITS: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
         head, t, s = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-        m_i, l_i, acc = _q4_qsa_attn_tiles(inputs, strides, scale, G, CAP, T, ring_min_pos, first_head + head, t, s,
-                                           *HEADS, *PRECISION, *SELECTION, *RING, NUM_SPLITS, BLOCK_N)
+        m_i, l_i, acc = _q4_qsa_attn_tiles(
+            inputs, strides, scale, G, CAP, T, ring_min_pos, first_head + head, t, s,
+            HEADS[0], HEADS[1], HEADS[2], HEADS[3], HEADS[4],
+            PRECISION[0], PRECISION[1], PRECISION[2],
+            SELECTION[0], SELECTION[1], SELECTION[2], SELECTION[3],
+            RING[0], RING[1], RING[2], RING[3],
+            NUM_SPLITS, BLOCK_N,
+        )
         R_PAD: tl.constexpr = HEADS[2]
         D_PAD: tl.constexpr = HEADS[4]
         row = ((head * T + t) * NUM_SPLITS + s) * R_PAD + tl.arange(0, R_PAD)
@@ -926,6 +1104,15 @@ def fused_qwen4_deltanet_decode_bt1(
     """Run conv1d+silu + exact gated delta rule + RMSNormGated in 3 fused Triton kernels."""
     assert HAS_TRITON and qkv_new.is_cuda and qkv_new.dtype == torch.bfloat16
     B = int(qkv_new.shape[0])
+    if B == 1 and head_dim == 128 and (n_v_heads % n_k_heads) == 0:
+        from .hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        if hip_mod is not None:
+            return hip_mod.launch_gdn_decode_bt1(
+                conv_buf, qkv_new.contiguous(), w_conv_t, z.contiguous(),
+                b_raw.contiguous(), a_raw.contiguous(), a_exp_neg, dt_bias, norm_w,
+                S, float(norm_eps), int(n_k_heads), int(n_v_heads), bool(gate_sigmoid),
+            )
     dev = qkv_new.device
     key_dim = n_k_heads * head_dim
     val_dim = n_v_heads * head_dim
@@ -1037,13 +1224,21 @@ def _choose_int8_splitk(m: int, n: int) -> int:
     return 1
 
 
+_INT8_DEQUANT_SCRATCH: dict[tuple[int], torch.Tensor] = {}
+
+
 def int8_row_gemv(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Compute `x @ (w_i8 * scale[:, None]).T` with Split-K 1-byte/weight Triton GEMV for `T=1..4` CUDA decode/verify."""
+    """Compute `x @ (w_i8 * scale[:, None]).T` with Wave32 HIP (T=1) or Split-K Triton GEMV for CUDA decode/verify."""
     orig = x.shape[:-1]
     n = int(x.shape[-1])
     m = int(w_i8.shape[0])
     x2 = x.reshape(-1, n)
     T = int(x2.shape[0])
+    if T == 1 and x.is_cuda and x.dtype == torch.bfloat16:
+        from .hip_kernels import hip_int8_row_gemv
+        y_hip = hip_int8_row_gemv(x2, w_i8, scale)
+        if y_hip is not None:
+            return y_hip.reshape(*orig, m)
     if HAS_TRITON and x.is_cuda and 5 <= T <= 6 and x.dtype == torch.bfloat16:
         # The register-shared kernel computes up to four rows per launch.
         return torch.cat([int8_row_gemv(rows, w_i8, scale) for rows in x2.split(3)]).reshape(*orig, m)
@@ -1081,8 +1276,43 @@ def int8_row_gemv(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor) -> t
                     partials, scale, y, m, T_ACT=T, SPLIT_K=sk, BLOCK_M=rbm, num_warps=4,
                 )
         return y.reshape(*orig, m)
+    if x.is_cuda and x.dtype == torch.bfloat16:
+        if (n % 16) == 0 and scale.dtype == torch.float16:
+            from .hip_kernels import get_hip_qwen4
+            hip_mod = get_hip_qwen4()
+            if hip_mod is not None:
+                need = m * n
+                key = (x.device.index or 0,)
+                buf = _INT8_DEQUANT_SCRATCH.get(key)
+                if buf is None or buf.numel() < need:
+                    buf = torch.empty(need, dtype=torch.bfloat16, device=x.device)
+                    _INT8_DEQUANT_SCRATCH[key] = buf
+                w_bf = buf[:need].view(m, n)
+                hip_mod.launch_dequant_int8_to_bf16(w_i8, scale, w_bf)
+                return F.linear(x2, w_bf).reshape(*orig, m)
+        w_bf = w_i8.to(torch.bfloat16) * scale.to(torch.bfloat16).unsqueeze(-1)
+        return F.linear(x2, w_bf).reshape(*orig, m)
     w_f = w_i8.to(torch.float32) * scale.to(torch.float32).unsqueeze(-1)
     return F.linear(x2.float(), w_f).to(x.dtype).reshape(*orig, m)
+
+
+def int8_row_gemv_silu_div(
+    x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor, silu_m: int, inv_c: float
+) -> torch.Tensor:
+    """Compute `int8_row_gemv` with fused `silu(y[..., :silu_m] * inv_c)` on HIP T=1."""
+    orig = x.shape[:-1]
+    n = int(x.shape[-1])
+    x2 = x.reshape(-1, n)
+    if x2.shape[0] == 1 and x.is_cuda and x.dtype == torch.bfloat16:
+        from .hip_kernels import hip_int8_row_gemv
+        y_hip = hip_int8_row_gemv(x2, w_i8, scale, silu_m=silu_m, inv_c=inv_c)
+        if y_hip is not None:
+            return y_hip.reshape(*orig, int(w_i8.shape[0]))
+    out = int8_row_gemv(x, w_i8, scale)
+    head = fused_silu_div(out[..., :silu_m], inv_c)
+    if silu_m < out.shape[-1]:
+        return torch.cat([head, out[..., silu_m:]], dim=-1)
+    return head
 
 
 def int8_row_gemv_swiglu(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -1093,6 +1323,11 @@ def int8_row_gemv_swiglu(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tenso
     inter = m // 2
     x2 = x.reshape(-1, n)
     T = int(x2.shape[0])
+    if T == 1 and x.is_cuda and x.dtype == torch.bfloat16:
+        from .hip_kernels import hip_int8_row_gemv_swiglu
+        y_hip = hip_int8_row_gemv_swiglu(x2, w_i8, scale)
+        if y_hip is not None:
+            return y_hip.reshape(*orig, inter)
     if HAS_TRITON and x.is_cuda and 1 <= T <= 4 and x.dtype == torch.bfloat16 and n >= 1024:
         bm = 8
         bn = 256
@@ -1131,6 +1366,11 @@ def fused_qwen4_rms_norm(
     """1-kernel Triton Qwen4 `(1 + weight)` RMSNorm (plain or grouped); exact PyTorch fallback on CPU."""
     d_last = int(x.shape[-1])
     g = d_last if group_size is None else int(group_size)
+    if x.is_cuda and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 and g in (128, 256, 2048) and (d_last % g) == 0:
+        from .hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        if hip_mod is not None:
+            return hip_mod.launch_qwen4_rmsnorm(x.contiguous(), weight.contiguous(), float(eps), g)
     if HAS_TRITON and x.is_cuda and x.dtype == torch.bfloat16 and g <= 4096 and (d_last % g) == 0:
         w_mod = d_last // g
         n_groups = x.numel() // g
@@ -1204,6 +1444,18 @@ def fused_hc_combine(
     C = int(inj.shape[-1])
     H = int(delta.shape[-1])
     n_tok = delta.numel() // H
+    if (
+        h.is_cuda and h.dtype == torch.bfloat16 and delta.dtype == torch.bfloat16
+        and inj.dtype == torch.bfloat16 and C == 4 and (H % 8) == 0
+        and (delta_inj is None or delta_inj.dtype == torch.bfloat16)
+    ):
+        from .hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        if hip_mod is not None:
+            return hip_mod.launch_hc_combine(
+                h.contiguous(), delta.contiguous(), inj.contiguous(),
+                delta_inj.contiguous() if delta_inj is not None else None, H,
+            )
     if HAS_TRITON and h.is_cuda and h.dtype == torch.bfloat16 and C in (1, 2, 4, 8):
         out = torch.empty_like(h)
         dinj_c = delta_inj.contiguous() if delta_inj is not None else inj
@@ -1262,6 +1514,64 @@ def fused_qwen4_deltanet_prefill(
             N_KH=n_kh, N_VH=n_vh, REP=n_vh // n_kh, D_K=d_k, K_PAD=triton.next_power_of_2(d_k),
             D_V=d_v, BLOCK_V=block_v, num_warps=4,
         )
+    return out
+
+
+_GDN_WY_SCRATCH: dict[tuple[int, int, int], tuple[torch.Tensor, ...]] = {}
+
+
+def fused_qwen4_deltanet_prefill_bf16(
+    q: torch.Tensor,      # [1, T, N_KH, 128] fp32
+    k: torch.Tensor,      # [1, T, N_KH, 128] fp32
+    v: torch.Tensor,      # [1, T, N_VH, 128] bf16
+    beta: torch.Tensor,   # [1, T, N_VH] fp32
+    decay: torch.Tensor,  # [1, T, N_VH] fp32
+    S: torch.Tensor,      # [1, N_VH, 128, 128] fp32 (in-place)
+) -> torch.Tensor:
+    """Infinity-Cache-tiled Chunkwise WY GatedDeltaNet prefill (`T_sub=512, C=32`); returns BF16."""
+    B, T, n_kh, d_k = (int(s) for s in q.shape)
+    n_vh, d_v = int(v.shape[2]), int(v.shape[3])
+    if not (HAS_TRITON and B == 1 and T >= 64 and d_k == 128 and d_v == 128 and n_vh % n_kh == 0):
+        return fused_qwen4_deltanet_prefill(q, k, v, beta, decay, S).to(torch.bfloat16)
+
+    C = 32
+    T_sub = 512
+    nc_max = T_sub // C
+    dev = S.device
+    key = (dev.index or 0, n_vh, d_k)
+    bufs = _GDN_WY_SCRATCH.get(key)
+    if bufs is None:
+        W = torch.empty((n_vh, nc_max, C, d_k), device=dev, dtype=torch.bfloat16)
+        U = torch.empty((n_vh, nc_max, C, d_k), device=dev, dtype=torch.bfloat16)
+        Ks = torch.empty((n_vh, nc_max, C, d_k), device=dev, dtype=torch.bfloat16)
+        H = torch.empty((n_vh, nc_max, d_k, d_k), device=dev, dtype=torch.bfloat16)
+        g = torch.empty((n_vh, nc_max, C), device=dev, dtype=torch.float32)
+        g_last = torch.empty((n_vh, nc_max), device=dev, dtype=torch.float32)
+        bufs = (W, U, Ks, H, g, g_last)
+        _GDN_WY_SCRATCH[key] = bufs
+    else:
+        W, U, Ks, H, g, g_last = bufs
+
+    out = torch.empty((1, T, n_vh, d_v), device=dev, dtype=torch.bfloat16)
+    rep = n_vh // n_kh
+    with torch.cuda.device(dev):
+        for t0 in range(0, T, T_sub):
+            t1 = min(t0 + T_sub, T)
+            ts = t1 - t0
+            nc_s = (ts + C - 1) // C
+            _q4_dn_wy_prep_kernel[(n_vh, nc_s)](
+                k[:, t0:t1], v[:, t0:t1], beta[:, t0:t1], decay[:, t0:t1],
+                W, U, Ks, g, g_last, ts,
+                N_KH=n_kh, N_VH=n_vh, REP=rep, D=d_k, C=C, num_warps=4,
+            )
+            _q4_dn_wy_recur_kernel[(n_vh, d_v // 32)](
+                W, U, Ks, g_last, S, H, U, nc_s,
+                D=d_k, C=C, BLOCK_V=32, num_warps=4,
+            )
+            _q4_dn_wy_out_kernel[(n_vh, nc_s)](
+                q[:, t0:t1], k[:, t0:t1], g, H, U, out[:, t0:t1], ts,
+                N_KH=n_kh, N_VH=n_vh, REP=rep, D=d_k, C=C, num_warps=4,
+            )
     return out
 
 

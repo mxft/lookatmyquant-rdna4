@@ -1,6 +1,7 @@
 """Grouped KV storage and bounded Qwen4 sparse attention."""
 from __future__ import annotations
 
+import os
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -39,6 +40,45 @@ def select_qsa_groups(iq, compressed, pos_t, budget, gs):
     Ties select the earlier group, independent of the chunk length or unused graph capacity.
     Ineligible padding IDs are always outside the query's completed prefix.
     """
+    if (
+        iq.is_cuda and iq.dtype == torch.bfloat16 and compressed.dtype == torch.bfloat16
+        and iq.ndim == 4 and compressed.ndim == 3
+        and iq.shape[0] == 1 and iq.shape[1] == 1 and iq.shape[2] == 4 and iq.shape[3] == 128
+        and compressed.shape[0] == 1 and compressed.shape[2] == 128
+        and gs > 0 and budget > 0
+    ):
+        keep = min(budget // gs, compressed.shape[1])
+        if keep > 0:
+            from .hip_kernels import get_hip_qwen4
+            hip_mod = get_hip_qwen4()
+            if hip_mod is not None:
+                return hip_mod.launch_qsa_score_groups_t1(
+                    iq.contiguous(), compressed.contiguous(), pos_t.int().contiguous(), keep, int(gs),
+                )
+    if (
+        iq.is_cuda and iq.dtype == torch.bfloat16 and compressed.dtype == torch.bfloat16
+        and iq.ndim == 4 and compressed.ndim == 3
+        and iq.shape[0] == 1 and iq.shape[1] >= 32 and iq.shape[2] == 4 and iq.shape[3] == 128
+        and compressed.shape[0] == 1 and compressed.shape[1] >= 1024 and compressed.shape[2] == 128
+        and gs > 0 and budget >= 1024 and os.environ.get("LAMQ_EXACT_DENSE") != "1"
+    ):
+        from .hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        if hip_mod is not None:
+            T_q = int(iq.shape[1])
+            G_tot = int(compressed.shape[1])
+            keep = min(budget // gs, G_tot)
+            out = torch.empty((1, T_q, keep), device=iq.device, dtype=torch.int32)
+            comp_t = compressed[0].T
+            pos_i32 = pos_t.int().contiguous()
+            tc = min(T_q, max(16, (32 << 20) // max(1, 8 * G_tot)))
+            for t0 in range(0, T_q, tc):
+                t1 = min(T_q, t0 + tc)
+                n = t1 - t0
+                dots = torch.matmul(iq[0, t0:t1].reshape(n * 4, 128), comp_t).view(n, 4, G_tot)
+                sc = hip_mod.launch_qsa_relu_sum_mask_fp32(dots, pos_i32[t0:t1], int(gs))
+                out[0, t0:t1] = sc.topk(keep, dim=-1, sorted=False).indices.to(torch.int32)
+            return out
     if (iq.is_cuda and triton_kernels.HAS_TRITON and iq.dtype in triton_kernels._QSA_FLOAT_DTYPES
             and compressed.dtype in triton_kernels._QSA_FLOAT_DTYPES):
         return triton_kernels.qsa_score_groups_fwd(iq, compressed, pos_t, budget, gs)
@@ -116,6 +156,21 @@ def qsa_attention_torch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, 
 
 
 def _attention_kernel(q, k, v, ks, vs, groups, pos, scale, gs, mode_id, **kwargs):
+    if (
+        q.is_cuda and q.dtype == torch.bfloat16 and mode_id in (1, 2)
+        and q.shape[0] == 1 and q.shape[3] == 256 and gs == 4
+        and q.shape[1] == k.shape[1] * 8
+        and kwargs.get("tail_base") is None and kwargs.get("valid_groups") is None
+        and kwargs.get("k_ring") is None and kwargs.get("out_dtype") in (None, torch.bfloat16)
+        and ks is not None and vs is not None
+    ):
+        from .hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        if hip_mod is not None:
+            return hip_mod.launch_qsa_sparse_attn(
+                q.contiguous(), k, v, ks, vs, groups.int().contiguous(), pos.int().contiguous(),
+                float(scale), int(mode_id),
+            )
     if q.is_cuda and triton_kernels.HAS_TRITON:
         return triton_kernels.qsa_sparse_attn_fwd(
             q, k, v, k if ks is None else ks, v if vs is None else vs,
@@ -130,6 +185,17 @@ def _dense_attention(q, k, v, ks, vs, pos, gs, mode_id, *, dynamic=False, **ring
     scale = dim ** -0.5
     key_count = k.shape[2]
     split_decode = q.dtype in triton_kernels._QSA_FLOAT_DTYPES and triton_kernels._qsa_split_decode(length, key_count, dense=True)
+    if (
+        mode_id in (1, 2) and not ring and q.is_cuda and q.dtype == torch.bfloat16
+        and batch == 1 and length == 1 and dim == 256
+    ):
+        from .hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        if hip_mod is not None:
+            if mode_id == 1 and k.dtype == torch.int8:
+                return hip_mod.launch_dense_q8_attn_t1(q.contiguous(), k, v, ks, vs, pos.int(), scale)
+            if mode_id == 2 and k.dtype == torch.uint8:
+                return hip_mod.launch_dense_q4_attn_t1(q.contiguous(), k, v, ks, vs, pos.int(), scale)
     if q.is_cuda and triton_kernels.HAS_TRITON and (mode_id or split_decode):
         return triton_kernels.qwen4_dense_quant_attn_fwd(q, k, v, ks, vs, pos, scale, mode_id, **ring)
     output_dtype = q.dtype

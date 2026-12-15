@@ -84,7 +84,11 @@ __global__ void fwht_pow2_kernel(
         bool hi = (lane & lx) != 0;
         #pragma unroll
         for (int j = 0; j < K; ++j) {
+            #ifdef __HIP_PLATFORM_AMD__
+            float p = __shfl_xor_sync(0xffffffffull, reg[j], lx);
+            #else
             float p = __shfl_xor_sync(0xffffffffu, reg[j], lx);
+            #endif
             reg[j] = hi ? (p - reg[j]) : (reg[j] + p);
         }
     }
@@ -141,9 +145,9 @@ void launch_fwht_pow2(
     const bool* mp = mask ? mask->data_ptr<bool>() : nullptr;
 
     #define DISPATCH_K(KVAL) \
-        if (mp) fwht_pow2_kernel<KVAL, true, true><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, mp); \
-        else if (is_out) fwht_pow2_kernel<KVAL, true><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, nullptr); \
-        else fwht_pow2_kernel<KVAL, false><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, nullptr);
+        if (mp) { fwht_pow2_kernel<KVAL, true, true><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, mp); } \
+        else if (is_out) { fwht_pow2_kernel<KVAL, true><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, nullptr); } \
+        else { fwht_pow2_kernel<KVAL, false><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, nullptr); }
 
     if (n == 256) { DISPATCH_K(1); }
     else if (n == 512) { DISPATCH_K(2); }
@@ -166,12 +170,13 @@ def _get_cuda_fwht():
     _CUDA_FWHT_TRIED = True
     try:
         from torch.utils.cpp_extension import load_inline
+        cuda_cflags = ["-O3", "-ffast-math"] if getattr(torch.version, "hip", None) else ["-O3", "--use_fast_math"]
         _CUDA_FWHT_MOD = load_inline(
             name="lamq_cuda_fwht_v2",
             cpp_sources="void launch_fwht_pow2(torch::Tensor x, torch::Tensor signs, torch::Tensor y, int T_div, float inv_sqrt_n, bool is_out, std::optional<torch::Tensor> mask);",
             cuda_sources=_CUDA_FWHT_SRC,
             functions=["launch_fwht_pow2"],
-            extra_cuda_cflags=["-O3", "--use_fast_math"],
+            extra_cuda_cflags=cuda_cflags,
             verbose=False,
         )
     except Exception as exc:
@@ -205,10 +210,14 @@ def _fwht_pow2_kernel(
     tl.store(Y + r * stride_y + offs, v)
 
 
+_DOT_PRECISION = "ieee" if getattr(torch.version, "hip", None) else "tf32x3"
+
+
 @triton.jit
 def _rht_kernel(
     X, S, A, B, Y, T, stride_x, stride_y, stride_s, inv_sqrt_n,
-    a: tl.constexpr, b: tl.constexpr, BP: tl.constexpr, IB: tl.constexpr, KC: tl.constexpr, OUT: tl.constexpr, Mask=None,
+    a: tl.constexpr, b: tl.constexpr, BP: tl.constexpr, IB: tl.constexpr, KC: tl.constexpr, OUT: tl.constexpr,
+    Mask=None, DOT_PREC: tl.constexpr = "tf32x3",
 ):
     r = tl.program_id(0).to(tl.int64)
     jb = tl.program_id(1)
@@ -237,12 +246,12 @@ def _rht_kernel(
         V = tl.load(X + r * stride_x + vidx, mask=kb_ok[None, :], other=0.0).to(tl.float32)
         if not OUT:
             V = V * tl.load(S + s_row * stride_s + vidx, mask=kb_ok[None, :], other=0.0)
-        W = tl.dot(V, Bp, input_precision="tf32x3")
+        W = tl.dot(V, Bp, input_precision=DOT_PREC)
         if OUT:
             Ap = tl.load(A + kr[None, :] * a + i[:, None])
         else:
             Ap = tl.load(A + i[:, None] * a + kr[None, :])
-        acc = tl.dot(Ap, W, acc, input_precision="tf32x3")
+        acc = tl.dot(Ap, W, acc, input_precision=DOT_PREC)
     z = acc * inv_sqrt_n
     if OUT:
         z = z * tl.load(S + s_row * stride_s + oidx, mask=j_ok[None, :], other=0.0)
@@ -321,6 +330,6 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool, mask: torch.Tensor | No
         _rht_kernel[(S * T, triton.cdiv(b, 16), a // IB)](
             x2, signs, A, B, y, t_div, x2.stride(0), y.stride(0), signs.stride(0),
             1.0 / math.sqrt(n), a=a, b=b, BP=max(16, triton.next_power_of_2(b)), IB=IB, KC=min(a, 32), OUT=out, Mask=mask,
-            num_warps=4,
+            DOT_PREC=_DOT_PRECISION, num_warps=4,
         )
     return y.reshape(shape)

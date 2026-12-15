@@ -530,13 +530,17 @@ class PLETableReader:
             self._idx_mm, dtype=np.uint32, count=n_blk * self.n_buckets, offset=self.num_rows
         ).reshape(n_blk, self.n_buckets)
 
-        # Open ple_ngram.bin for direct pread (thread-safe, zero extra RAM copies)
+        # Open ple_ngram.bin and mmap hot buckets zero-copy within ple_ram_mb
         self._bin_fd = os.open(str(self.dir / "ple_ngram.bin"), os.O_RDONLY)
-
-        # Optional hot-bucket RAM pinning: preload hottest contiguous prefix b00..bK within ple_ram_mb
-        self._pinned_raw: dict[int, bytes] = {}
+        bin_size = os.fstat(self._bin_fd).st_size
+        self._bin_mm: mmap.mmap | None = (
+            mmap.mmap(self._bin_fd, bin_size, access=mmap.ACCESS_READ)
+            if bin_size > 0 and self.ple_ram_budget_bytes > 0
+            else None
+        )
+        self._bin_mv: memoryview | None = memoryview(self._bin_mm) if self._bin_mm is not None else None
         self._pinned_mv: dict[int, memoryview] = {}
-        if self.ple_ram_budget_bytes > 0:
+        if self._bin_mv is not None:
             for kb, em in enumerate(self.buckets):
                 fmt = em["fmt"]
                 if fmt in ("mean", "zero"):
@@ -550,9 +554,8 @@ class PLETableReader:
                     continue
                 if self.pinned_bytes + nbytes > self.ple_ram_budget_bytes:
                     break
-                raw = _pread_exact(self._bin_fd, nbytes, int(em["byte_offset"]))
-                self._pinned_raw[kb] = raw
-                self._pinned_mv[kb] = memoryview(raw)
+                off = int(em["byte_offset"])
+                self._pinned_mv[kb] = self._bin_mv[off : off + nbytes]
                 self.pinned_buckets.append(kb)
                 self.pinned_bytes += nbytes
 
@@ -566,7 +569,12 @@ class PLETableReader:
         for mv in getattr(self, "_pinned_mv", {}).values():
             mv.release()
         self._pinned_mv = {}
-        self._pinned_raw = {}
+        if getattr(self, "_bin_mv", None) is not None:
+            self._bin_mv.release()
+            self._bin_mv = None
+        if getattr(self, "_bin_mm", None) is not None:
+            self._bin_mm.close()
+            self._bin_mm = None
         self.bucket_ids = None
         self.block_prefix = None
         if getattr(self, "_idx_mm", None) is not None:

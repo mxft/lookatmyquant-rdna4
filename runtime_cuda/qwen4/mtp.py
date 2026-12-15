@@ -115,6 +115,7 @@ class Qwen4NativeMTPCUDA:
         dim = int(self.config.head_dim * self.config.partial_rotary_factor)
         theta = self.config.mtp_rope_theta or self.config.rope_theta
         self.inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, device=self.device, dtype=torch.float32) / max(dim, 1)))
+        self._cg_pool = torch.cuda.graph_pool_handle() if self.device.type == "cuda" else None
 
     def make_cache(self, max_seq=2048, *, batch_size=1):
         return Qwen4NativeMTPCacheCUDA(self.config, self.device, max_seq, batch_size)
@@ -178,7 +179,7 @@ class Qwen4NativeMTPCUDA:
                 with torch.cuda.stream(side):
                     self._body(emb_in, hidden_in, cache, start, pos_in, rope_in, sparse, mix)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=side):
+                with torch.cuda.graph(graph, pool=self._cg_pool, stream=side):
                     outputs = self._body(emb_in, hidden_in, cache, start, pos_in, rope_in, sparse, mix)
                 torch.cuda.current_stream(self.device).wait_stream(side)
                 entry = cache._cg_map[key] = (graph, emb_in, hidden_in, pos_in, rope_in, outputs)

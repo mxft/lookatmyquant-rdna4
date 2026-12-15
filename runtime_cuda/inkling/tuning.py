@@ -56,8 +56,9 @@ def gpu_info(device: torch.device | int | str | None = None) -> GpuInfo:
     cc = (p.major, p.minor)
     l1 = L1_PER_SM_KB.get(cc, round(p.shared_memory_per_multiprocessor / 1024 * 1.28)) * 1024
     mem = 2 * p.memory_clock_rate * 1e3 * p.memory_bus_width / 8 / 1e9  # DDR: two transfers a clock
+    smem_optin = getattr(p, "shared_memory_per_block_optin", p.shared_memory_per_block)
     return GpuInfo(p.name, cc, p.multi_processor_count, p.L2_cache_size, p.shared_memory_per_multiprocessor,
-                   p.shared_memory_per_block_optin, l1, round(mem, 1))
+                   smem_optin, l1, round(mem, 1))
 
 
 @dataclass
@@ -152,7 +153,9 @@ def resolve(info: GpuInfo, tables: list[dict] | None = None) -> Tuning:
     for e in tables:
         if e["gpu"]["key"] == info.key:
             return _from_table(e, info, f"measured on this card ({e['gpu']['key']}, {e.get('measured', '?')})")
-    same_arch = [e for e in tables if tuple(e["gpu"]["cc"]) == info.cc]
+    is_amd = "amd" in info.name.lower() or "radeon" in info.name.lower()
+    same_vendor = [e for e in tables if ("amd" in e["gpu"]["name"].lower() or "radeon" in e["gpu"]["name"].lower()) == is_amd]
+    same_arch = [e for e in same_vendor if tuple(e["gpu"]["cc"]) == info.cc]
     if same_arch:
         e = min(same_arch, key=lambda e: abs(e["gpu"]["sms"] - info.sms))
         return _from_table(e, info, f"nearest measured sm{info.cc[0]}{info.cc[1]} card {e['gpu']['key']} ({e['gpu']['sms']} SMs, this card {info.sms})")

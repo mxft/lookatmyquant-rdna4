@@ -76,16 +76,16 @@ def _load_chunk(row_base, c, r_ok, c_ok, nch, wpr, LM: tl.constexpr, CH_BITS: tl
         wbase = bit_base >> 5
     ptr = row_base[:, None] + wbase[None, :]
     ok = r_ok[:, None] & c_ok[None, :]
-    w0 = tl.load(ptr, mask=ok, other=0).to(tl.uint32, bitcast=True)
+    w0 = tl.load(ptr, mask=ok, other=0, cache_modifier=".cg").to(tl.uint32, bitcast=True)
     w1, w2, w3, w4 = w0, w0, w0, w0
     if NW > 1:
-        w1 = tl.load(ptr + 1, mask=ok & (wbase[None, :] + 1 < wpr), other=0).to(tl.uint32, bitcast=True)
+        w1 = tl.load(ptr + 1, mask=ok & (wbase[None, :] + 1 < wpr), other=0, cache_modifier=".cg").to(tl.uint32, bitcast=True)
     if NW > 2:
-        w2 = tl.load(ptr + 2, mask=ok & (wbase[None, :] + 2 < wpr), other=0).to(tl.uint32, bitcast=True)
+        w2 = tl.load(ptr + 2, mask=ok & (wbase[None, :] + 2 < wpr), other=0, cache_modifier=".cg").to(tl.uint32, bitcast=True)
     if NW > 3:
-        w3 = tl.load(ptr + 3, mask=ok & (wbase[None, :] + 3 < wpr), other=0).to(tl.uint32, bitcast=True)
+        w3 = tl.load(ptr + 3, mask=ok & (wbase[None, :] + 3 < wpr), other=0, cache_modifier=".cg").to(tl.uint32, bitcast=True)
     if NW > 4:
-        w4 = tl.load(ptr + 4, mask=ok & (wbase[None, :] + 4 < wpr), other=0).to(tl.uint32, bitcast=True)
+        w4 = tl.load(ptr + 4, mask=ok & (wbase[None, :] + 4 < wpr), other=0, cache_modifier=".cg").to(tl.uint32, bitcast=True)
     if CH_BITS % 32 != 0:
         shift = (bit_base & 31)[None, :]
         w0 = _align_word(w0, w1, shift)
@@ -737,9 +737,41 @@ class MoESideGEMV:
         if not self.has_nv:
             self.nv = [self.ptrs[0], self.ptrs[1], self.ptrs[1], self.ptrs[1], self.ptrs[1]]
 
+        self._is_canonical_rtr8 = (
+            not self.has_nv
+            and self.groups == 1
+            and len(slabs) == 8
+            and [s[0] for s in slabs] == list(_CANONICAL_PERIODIC_SLABS)
+            and all(self.consts[f"G{i}"] == 1 and self.consts[f"SW{i}"] == 12 for i in range(8))
+            and all(self.ptrs[3 * i + 1].dtype == torch.float16 for i in range(8))
+        )
+        self._hip_ptrs = None
+        if self._is_canonical_rtr8 and getattr(torch.version, "hip", None):
+            # 8 KB FP16 LUTs allow 4 concurrent slabs to fit inside RDNA 4's 32 KB L0 cache
+            hp = list(self.ptrs)
+            for i in range(8):
+                t = hp[3 * i + 2]
+                hp[3 * i + 2] = t if t.dtype == torch.float16 else t.to(torch.float16).contiguous()
+            self._hip_ptrs = hp
+
+    def dequant_batch(self, eids: torch.Tensor, w_out: torch.Tensor) -> None:
+        from ..qwen4.hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        assert hip_mod is not None and self._hip_ptrs is not None
+        hip_mod.launch_dequant_trellis_batch(
+            eids, self.slab_of, self.loc_of, w_out, *self._hip_ptrs, self.m, self.n,
+        )
+
     def __call__(self, x: torch.Tensor, eids: torch.Tensor, x_div: int, out: torch.Tensor | None = None,
                  x_raw: torch.Tensor | None = None) -> torch.Tensor:
         S = eids.numel()
+        if self._hip_ptrs is not None and out is None and x.is_cuda and x.dtype == torch.float32 and (self.n % 16) == 0:
+            from ..qwen4.hip_kernels import get_hip_qwen4
+            hip_mod = get_hip_qwen4()
+            if hip_mod is not None:
+                return hip_mod.launch_moe_rtr_lds_gemv(
+                    x, eids, self.slab_of, self.loc_of, *self._hip_ptrs, self.m, self.n, x_div,
+                )
         y = out if out is not None else torch.empty(S, self.m, dtype=torch.float32, device=x.device)
         if self.has_nv:
             assert x_raw is not None, "this side has NVFP4 experts: pass x_raw (the unrotated activation)"
