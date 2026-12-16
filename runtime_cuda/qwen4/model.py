@@ -1085,6 +1085,7 @@ class PackedQwen4MoE:
         return (out + sh).reshape(B, T, H)
 
     _w_scratch: dict[tuple[int, int], torch.Tensor] = {}
+    _w_fp8_scratch: dict[tuple[int, int], torch.Tensor] = {}
     _slot_scratch: dict[int, torch.Tensor] = {}
 
     def _fast_moe_prefill_grouped(
@@ -1093,12 +1094,18 @@ class PackedQwen4MoE:
     ) -> torch.Tensor:
         dev = xr_all.device
         H, I = self.H, self.I
+        use_fp8 = (
+            H == 2048 and I == 512
+            and hasattr(hip_mod, "has_gfx12_fp8") and hip_mod.has_gfx12_fp8()
+            and os.environ.get("LAMQ_DISABLE_FP8_PREFILL") != "1"
+            and os.environ.get("LAMQ_EXACT_DENSE") != "1"
+        )
         b_exp = int(os.environ.get("LAMQ_MOE_PREFILL_BEXP", "8"))
 
         flat_eids = topk_idx.reshape(-1)
         order = torch.argsort(flat_eids)
         counts = torch.bincount(flat_eids, minlength=self.E)
-        packed_gpu, meta_cpu = hip_mod.plan_moe_chunks_cpp(counts, b_exp)
+        packed_gpu, meta_cpu = hip_mod.plan_moe_chunks_cpp(counts, b_exp, 16 if use_fp8 else 1)
         n_chunks = int(meta_cpu.shape[0])
         if n_chunks == 0:
             return sh
@@ -1114,21 +1121,53 @@ class PackedQwen4MoE:
         all_toks_l = all_slots // K
         all_slots_masked = torch.where(reid_gpu >= 0, all_slots.to(torch.int32), -1)
 
-        xr_bf16 = xr_all.to(torch.bfloat16).contiguous()
         dev_i = dev.index or 0
         need_elems = b_exp * max(2 * I * H, H * I)
-        key = (dev_i, need_elems)
-        scratch = PackedQwen4MoE._w_scratch.get(key)
-        if scratch is None or scratch.numel() < need_elems:
-            scratch = torch.empty(need_elems, dtype=torch.bfloat16, device=dev)
-            PackedQwen4MoE._w_scratch[key] = scratch
-
         need_slots = N * K * H
         slot_buf = PackedQwen4MoE._slot_scratch.get(dev_i)
         if slot_buf is None or slot_buf.numel() < need_slots:
             slot_buf = torch.empty(need_slots, dtype=torch.bfloat16, device=dev)
             PackedQwen4MoE._slot_scratch[dev_i] = slot_buf
         dn_slots = slot_buf[:need_slots].view(N * K, H)
+
+        if use_fp8:
+            xr_fp8, xr_sc = hip_mod.launch_quant_f32_to_fp8_rowwise(xr_all.contiguous())
+            all_x_fp8 = xr_fp8.index_select(0, all_toks_l)
+            all_x_sc = xr_sc.index_select(0, all_toks_l)
+            key = (dev_i, need_elems)
+            scratch_f8 = PackedQwen4MoE._w_fp8_scratch.get(key)
+            if scratch_f8 is None or scratch_f8.numel() < need_elems:
+                scratch_f8 = torch.empty(need_elems, dtype=torch.float8_e4m3fn, device=dev)
+                PackedQwen4MoE._w_fp8_scratch[key] = scratch_f8
+            gu_scales = self._gu_side._hip_ptrs[1::3]
+            dn_scales = self._dn_side._hip_ptrs[1::3]
+            for nb, max_c, eo, ro, n_rows in chunks:
+                e_sl = eids_gpu[eo : eo + nb]
+                reid_sl = reid_gpu[ro : ro + n_rows]
+                w_gu = scratch_f8[: nb * 2 * I * H].view(nb, 2 * I, H)
+                self._gu_side.dequant_batch_fp8(e_sl, w_gu)
+                x_gu = all_x_fp8[ro : ro + n_rows].view(nb, max_c, H)
+                x_gu_sc = all_x_sc[ro : ro + n_rows]
+                y_gu = hip_mod.launch_bmm_fp8_strided(x_gu, w_gu)
+                x_dn, x_dn_sc = hip_mod.launch_moe_swiglu_fwht512_fp8_rescaled(
+                    y_gu.view(n_rows, 2 * I), x_gu_sc, self._dn_s_in_all, reid_sl,
+                    self._gu_side.slab_of, self._gu_side.loc_of, *gu_scales,
+                )
+                w_dn = scratch_f8[: nb * H * I].view(nb, H, I)
+                self._dn_side.dequant_batch_fp8(e_sl, w_dn)
+                y_dn = hip_mod.launch_bmm_fp8_strided(x_dn.view(nb, max_c, I), w_dn)
+                hip_mod.launch_moe_scatter_slots_rescaled_bf16(
+                    y_dn.view(n_rows, H), x_dn_sc, reid_sl, all_slots_masked[ro : ro + n_rows],
+                    self._dn_side.slab_of, self._dn_side.loc_of, *dn_scales, dn_slots,
+                )
+            return hip_mod.launch_moe_reduce_k_bf16_add(dn_slots.view(N, K, H), topk_w.contiguous(), sh.contiguous())
+
+        xr_bf16 = xr_all.to(torch.bfloat16).contiguous()
+        key = (dev_i, need_elems)
+        scratch = PackedQwen4MoE._w_scratch.get(key)
+        if scratch is None or scratch.numel() < need_elems:
+            scratch = torch.empty(need_elems, dtype=torch.bfloat16, device=dev)
+            PackedQwen4MoE._w_scratch[key] = scratch
 
         for nb, max_c, eo, ro, n_rows in chunks:
             e_sl = eids_gpu[eo : eo + nb]
@@ -3334,6 +3373,7 @@ def stream_qwen4_cuda(
         torch.cuda.synchronize(model.device)
         if len(prompt_ids) - reused >= 1024:
             PackedQwen4MoE._slot_scratch.clear()
+            PackedQwen4MoE._w_fp8_scratch.clear()
             torch.cuda.empty_cache()
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
@@ -3528,6 +3568,7 @@ def stream_qwen4_cuda(
             d_kv._cg_map.clear()
         if len(prompt_ids) >= 1024:
             PackedQwen4MoE._slot_scratch.clear()
+            PackedQwen4MoE._w_fp8_scratch.clear()
         cache = d_kv = logits = h_cur = pen_vec = None
         if model.device.type == "cuda":
             torch.cuda.empty_cache()

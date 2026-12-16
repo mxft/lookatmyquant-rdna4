@@ -76,7 +76,7 @@ def select_qsa_groups(iq, compressed, pos_t, budget, gs):
                 t1 = min(T_q, t0 + tc)
                 n = t1 - t0
                 dots = torch.matmul(iq[0, t0:t1].reshape(n * 4, 128), comp_t).view(n, 4, G_tot)
-                sc = hip_mod.launch_qsa_relu_sum_mask_fp32(dots, pos_i32[t0:t1], int(gs))
+                sc = hip_mod.launch_qsa_relu_sum_mask_fp16(dots, pos_i32[t0:t1], int(gs))
                 out[0, t0:t1] = sc.topk(keep, dim=-1, sorted=False).indices.to(torch.int32)
             return out
     if (iq.is_cuda and triton_kernels.HAS_TRITON and iq.dtype in triton_kernels._QSA_FLOAT_DTYPES

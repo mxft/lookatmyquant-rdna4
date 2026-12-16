@@ -762,6 +762,14 @@ class MoESideGEMV:
             eids, self.slab_of, self.loc_of, w_out, *self._hip_ptrs, self.m, self.n,
         )
 
+    def dequant_batch_fp8(self, eids: torch.Tensor, w_out: torch.Tensor) -> None:
+        from ..qwen4.hip_kernels import get_hip_qwen4
+        hip_mod = get_hip_qwen4()
+        assert hip_mod is not None and self._hip_ptrs is not None
+        hip_mod.launch_dequant_trellis_batch_fp8(
+            eids, self.slab_of, self.loc_of, w_out, *self._hip_ptrs, self.m, self.n,
+        )
+
     def __call__(self, x: torch.Tensor, eids: torch.Tensor, x_div: int, out: torch.Tensor | None = None,
                  x_raw: torch.Tensor | None = None) -> torch.Tensor:
         S = eids.numel()

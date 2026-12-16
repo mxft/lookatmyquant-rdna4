@@ -1225,6 +1225,7 @@ def _choose_int8_splitk(m: int, n: int) -> int:
 
 
 _INT8_DEQUANT_SCRATCH: dict[tuple[int], torch.Tensor] = {}
+_FP8_DEQUANT_SCRATCH: dict[tuple[int], torch.Tensor] = {}
 
 
 def int8_row_gemv(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -1283,6 +1284,24 @@ def int8_row_gemv(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor) -> t
             if hip_mod is not None:
                 need = m * n
                 key = (x.device.index or 0,)
+                if (
+                    T >= 256 and (T % 16) == 0 and (m % 16) == 0 and need >= (2048 * 2048)
+                    and hasattr(hip_mod, "has_gfx12_fp8") and hip_mod.has_gfx12_fp8()
+                    and os.environ.get("LAMQ_DISABLE_FP8_PREFILL") != "1"
+                    and os.environ.get("LAMQ_EXACT_DENSE") != "1"
+                ):
+                    f8_buf = _FP8_DEQUANT_SCRATCH.get(key)
+                    if f8_buf is None or f8_buf.numel() < need:
+                        f8_buf = torch.empty(need, dtype=torch.float8_e4m3fn, device=x.device)
+                        _FP8_DEQUANT_SCRATCH[key] = f8_buf
+                    w_fp8 = f8_buf[:need].view(m, n)
+                    hip_mod.launch_dequant_int8_to_fp8(w_i8, w_fp8)
+                    x_fp8, x_sc = hip_mod.launch_quant_bf16_to_fp8_rowwise(x2.contiguous())
+                    return torch._scaled_mm(
+                        x_fp8, w_fp8.T,
+                        scale_a=x_sc, scale_b=scale.to(torch.float32).view(1, m),
+                        out_dtype=torch.bfloat16,
+                    ).reshape(*orig, m)
                 buf = _INT8_DEQUANT_SCRATCH.get(key)
                 if buf is None or buf.numel() < need:
                     buf = torch.empty(need, dtype=torch.bfloat16, device=x.device)
