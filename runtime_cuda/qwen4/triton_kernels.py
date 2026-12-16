@@ -1234,7 +1234,7 @@ def int8_row_gemv(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor) -> t
     m = int(w_i8.shape[0])
     x2 = x.reshape(-1, n)
     T = int(x2.shape[0])
-    if T == 1 and x.is_cuda and x.dtype == torch.bfloat16:
+    if 1 <= T <= 6 and x.is_cuda and x.dtype == torch.bfloat16:
         from .hip_kernels import hip_int8_row_gemv
         y_hip = hip_int8_row_gemv(x2, w_i8, scale)
         if y_hip is not None:
@@ -1303,7 +1303,7 @@ def int8_row_gemv_silu_div(
     orig = x.shape[:-1]
     n = int(x.shape[-1])
     x2 = x.reshape(-1, n)
-    if x2.shape[0] == 1 and x.is_cuda and x.dtype == torch.bfloat16:
+    if 1 <= x2.shape[0] <= 6 and x.is_cuda and x.dtype == torch.bfloat16:
         from .hip_kernels import hip_int8_row_gemv
         y_hip = hip_int8_row_gemv(x2, w_i8, scale, silu_m=silu_m, inv_c=inv_c)
         if y_hip is not None:
@@ -1323,7 +1323,7 @@ def int8_row_gemv_swiglu(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tenso
     inter = m // 2
     x2 = x.reshape(-1, n)
     T = int(x2.shape[0])
-    if T == 1 and x.is_cuda and x.dtype == torch.bfloat16:
+    if 1 <= T <= 6 and x.is_cuda and x.dtype == torch.bfloat16:
         from .hip_kernels import hip_int8_row_gemv_swiglu
         y_hip = hip_int8_row_gemv_swiglu(x2, w_i8, scale)
         if y_hip is not None:

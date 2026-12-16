@@ -412,6 +412,234 @@ __global__ void int8_row_gemv_fullrow_t1_kernel(
     }
 }
 
+template <int RPB, int WPB, bool SILU_HEAD, int T_ACT>
+__global__ void int8_row_gemm_fullrow_tk_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const int8_t* __restrict__ w_i8,
+    const __half* __restrict__ scale,
+    uint16_t* __restrict__ y_bf16,
+    int M, int N, int silu_m, float inv_c
+) {
+    __shared__ float s_w[RPB][T_ACT][WPB];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * RPB;
+    if (row0 >= M) return;
+
+    float acc[RPB][T_ACT];
+    #pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        #pragma unroll
+        for (int t = 0; t < T_ACT; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (int col = tid * 16; col < N; col += WPB * 512) {
+        int4 wv[RPB];
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            int row = row0 + r;
+            if (row < M) {
+                wv[r] = load_nt_i4(w_i8 + static_cast<int64_t>(row) * N + col);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < T_ACT; ++t) {
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * N + col);
+            const uint4 xv1 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * N + col + 8);
+            alignas(16) float x_loc[16];
+            x_loc[0]  = bf16_to_f32(xv0.x & 0xFFFFu); x_loc[1]  = bf16_to_f32(xv0.x >> 16);
+            x_loc[2]  = bf16_to_f32(xv0.y & 0xFFFFu); x_loc[3]  = bf16_to_f32(xv0.y >> 16);
+            x_loc[4]  = bf16_to_f32(xv0.z & 0xFFFFu); x_loc[5]  = bf16_to_f32(xv0.z >> 16);
+            x_loc[6]  = bf16_to_f32(xv0.w & 0xFFFFu); x_loc[7]  = bf16_to_f32(xv0.w >> 16);
+            x_loc[8]  = bf16_to_f32(xv1.x & 0xFFFFu); x_loc[9]  = bf16_to_f32(xv1.x >> 16);
+            x_loc[10] = bf16_to_f32(xv1.y & 0xFFFFu); x_loc[11] = bf16_to_f32(xv1.y >> 16);
+            x_loc[12] = bf16_to_f32(xv1.z & 0xFFFFu); x_loc[13] = bf16_to_f32(xv1.z >> 16);
+            x_loc[14] = bf16_to_f32(xv1.w & 0xFFFFu); x_loc[15] = bf16_to_f32(xv1.w >> 16);
+            #pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                if (row0 + r < M) acc[r][t] += dot16_i8_f32(wv[r], x_loc);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        #pragma unroll
+        for (int t = 0; t < T_ACT; ++t) {
+            float s = wave32_sum(acc[r][t]);
+            if (lane == 0) s_w[r][t][wid] = s;
+        }
+    }
+    __syncthreads();
+    if (tid < RPB * T_ACT) {
+        int r = tid / T_ACT;
+        int t = tid % T_ACT;
+        int row = row0 + r;
+        if (row < M) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WPB; ++w) tot += s_w[r][t][w];
+            float val = tot * __half2float(scale[row]);
+            if constexpr (SILU_HEAD) {
+                if (row < silu_m) {
+                    float z = val * inv_c;
+                    val = z / (1.0f + __expf(-z));
+                }
+            }
+            y_bf16[static_cast<int64_t>(t) * M + row] = f32_to_bf16(val);
+        }
+    }
+}
+
+template <int WARPS, int RPW, bool SILU_HEAD, int T_ACT>
+__global__ void int8_row_gemm_smalln_tk_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const int8_t* __restrict__ w_i8,
+    const __half* __restrict__ scale,
+    uint16_t* __restrict__ y_bf16,
+    int M, int N, int silu_m, float inv_c
+) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (blockIdx.x * WARPS + wid) * RPW;
+    if (row0 >= M) return;
+
+    float acc[RPW][T_ACT];
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        #pragma unroll
+        for (int t = 0; t < T_ACT; ++t) acc[r][t] = 0.0f;
+    }
+
+    if (N >= 512) {
+        for (int col = lane * 16; col < N; col += 512) {
+            int4 wv[RPW];
+            #pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                int row = row0 + r;
+                if (row < M) wv[r] = load_nt_i4(w_i8 + static_cast<int64_t>(row) * N + col);
+            }
+            #pragma unroll
+            for (int t = 0; t < T_ACT; ++t) {
+                const uint4 xv0 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * N + col);
+                const uint4 xv1 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * N + col + 8);
+                alignas(16) float x_loc[16];
+                x_loc[0]  = bf16_to_f32(xv0.x & 0xFFFFu); x_loc[1]  = bf16_to_f32(xv0.x >> 16);
+                x_loc[2]  = bf16_to_f32(xv0.y & 0xFFFFu); x_loc[3]  = bf16_to_f32(xv0.y >> 16);
+                x_loc[4]  = bf16_to_f32(xv0.z & 0xFFFFu); x_loc[5]  = bf16_to_f32(xv0.z >> 16);
+                x_loc[6]  = bf16_to_f32(xv0.w & 0xFFFFu); x_loc[7]  = bf16_to_f32(xv0.w >> 16);
+                x_loc[8]  = bf16_to_f32(xv1.x & 0xFFFFu); x_loc[9]  = bf16_to_f32(xv1.x >> 16);
+                x_loc[10] = bf16_to_f32(xv1.y & 0xFFFFu); x_loc[11] = bf16_to_f32(xv1.y >> 16);
+                x_loc[12] = bf16_to_f32(xv1.z & 0xFFFFu); x_loc[13] = bf16_to_f32(xv1.z >> 16);
+                x_loc[14] = bf16_to_f32(xv1.w & 0xFFFFu); x_loc[15] = bf16_to_f32(xv1.w >> 16);
+                #pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    if (row0 + r < M) acc[r][t] += dot16_i8_f32(wv[r], x_loc);
+                }
+            }
+        }
+    } else {
+        for (int col = lane * 8; col < N; col += 256) {
+            int2 wv[RPW];
+            #pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                int row = row0 + r;
+                if (row < M) wv[r] = load_nt_i2(w_i8 + static_cast<int64_t>(row) * N + col);
+            }
+            #pragma unroll
+            for (int t = 0; t < T_ACT; ++t) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * N + col);
+                alignas(16) float x_loc[8];
+                x_loc[0] = bf16_to_f32(xv.x & 0xFFFFu); x_loc[1] = bf16_to_f32(xv.x >> 16);
+                x_loc[2] = bf16_to_f32(xv.y & 0xFFFFu); x_loc[3] = bf16_to_f32(xv.y >> 16);
+                x_loc[4] = bf16_to_f32(xv.z & 0xFFFFu); x_loc[5] = bf16_to_f32(xv.z >> 16);
+                x_loc[6] = bf16_to_f32(xv.w & 0xFFFFu); x_loc[7] = bf16_to_f32(xv.w >> 16);
+                #pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    if (row0 + r < M) acc[r][t] += dot8_i8_f32(wv[r], x_loc);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        int row = row0 + r;
+        if (row < M) {
+            float sc_r = __half2float(scale[row]);
+            #pragma unroll
+            for (int t = 0; t < T_ACT; ++t) {
+                float s = wave32_sum(acc[r][t]);
+                if (lane == 0) {
+                    float val = s * sc_r;
+                    if constexpr (SILU_HEAD) {
+                        if (row < silu_m) {
+                            float z = val * inv_c;
+                            val = z / (1.0f + __expf(-z));
+                        }
+                    }
+                    y_bf16[static_cast<int64_t>(t) * M + row] = f32_to_bf16(val);
+                }
+            }
+        }
+    }
+}
+
+template <int T_ACT>
+__global__ void int8_row_gemm_swiglu_fullrow_tk_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    const int8_t* __restrict__ w_i8,
+    const __half* __restrict__ scale,
+    uint16_t* __restrict__ y_bf16,
+    int inter, int N
+) {
+    __shared__ float s_g[T_ACT][4];
+    __shared__ float s_u[T_ACT][4];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x;
+    if (row >= inter) return;
+
+    float ga[T_ACT], ua[T_ACT];
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) { ga[t] = 0.0f; ua[t] = 0.0f; }
+
+    for (int col = tid * 16; col < N; col += 2048) {
+        int4 wg = load_nt_i4(w_i8 + static_cast<int64_t>(row) * N + col);
+        int4 wu = load_nt_i4(w_i8 + static_cast<int64_t>(row + inter) * N + col);
+        #pragma unroll
+        for (int t = 0; t < T_ACT; ++t) {
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * N + col);
+            const uint4 xv1 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * N + col + 8);
+            alignas(16) float x_loc[16];
+            x_loc[0]  = bf16_to_f32(xv0.x & 0xFFFFu); x_loc[1]  = bf16_to_f32(xv0.x >> 16);
+            x_loc[2]  = bf16_to_f32(xv0.y & 0xFFFFu); x_loc[3]  = bf16_to_f32(xv0.y >> 16);
+            x_loc[4]  = bf16_to_f32(xv0.z & 0xFFFFu); x_loc[5]  = bf16_to_f32(xv0.z >> 16);
+            x_loc[6]  = bf16_to_f32(xv0.w & 0xFFFFu); x_loc[7]  = bf16_to_f32(xv0.w >> 16);
+            x_loc[8]  = bf16_to_f32(xv1.x & 0xFFFFu); x_loc[9]  = bf16_to_f32(xv1.x >> 16);
+            x_loc[10] = bf16_to_f32(xv1.y & 0xFFFFu); x_loc[11] = bf16_to_f32(xv1.y >> 16);
+            x_loc[12] = bf16_to_f32(xv1.z & 0xFFFFu); x_loc[13] = bf16_to_f32(xv1.z >> 16);
+            x_loc[14] = bf16_to_f32(xv1.w & 0xFFFFu); x_loc[15] = bf16_to_f32(xv1.w >> 16);
+            ga[t] += dot16_i8_f32(wg, x_loc);
+            ua[t] += dot16_i8_f32(wu, x_loc);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        float sg = wave32_sum(ga[t]);
+        float su = wave32_sum(ua[t]);
+        if (lane == 0) { s_g[t][wid] = sg; s_u[t][wid] = su; }
+    }
+    __syncthreads();
+    if (tid < T_ACT) {
+        float g = ((s_g[tid][0] + s_g[tid][1]) + (s_g[tid][2] + s_g[tid][3])) * __half2float(scale[row]);
+        float u = ((s_u[tid][0] + s_u[tid][1]) + (s_u[tid][2] + s_u[tid][3])) * __half2float(scale[row + inter]);
+        y_bf16[static_cast<int64_t>(tid) * inter + row] = f32_to_bf16((g / (1.0f + __expf(-g))) * u);
+    }
+}
+
 template <int RPB>
 __global__ void int8_row_gemv_swiglu_fullrow_t1_kernel(
     const uint16_t* __restrict__ x_bf16,
@@ -842,6 +1070,125 @@ __global__ void gdn_step_rmsnorm_bt1_kernel(
     out_core[h * 128 + v] = f32_to_bf16(o_norm * norm_w[v] * gate);
 }
 
+__global__ void gdn_conv1d_silu_tk_kernel(
+    uint16_t* __restrict__ conv_buf,       // [3, D] bf16
+    uint16_t* __restrict__ conv_hist,      // optional [T, 3, D] bf16
+    const uint16_t* __restrict__ qkv_new,  // [T, D] bf16
+    const uint16_t* __restrict__ w_conv_t, // [4, D] bf16
+    uint16_t* __restrict__ conv_out,       // [T, D] bf16
+    int T, int D
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    uint16_t c0 = conv_buf[i];
+    uint16_t c1 = conv_buf[D + i];
+    uint16_t c2 = conv_buf[2 * D + i];
+    float w0 = bf16_to_f32(w_conv_t[i]);
+    float w1 = bf16_to_f32(w_conv_t[D + i]);
+    float w2 = bf16_to_f32(w_conv_t[2 * D + i]);
+    float w3 = bf16_to_f32(w_conv_t[3 * D + i]);
+    for (int t = 0; t < T; ++t) {
+        uint16_t c3 = qkv_new[static_cast<int64_t>(t) * D + i];
+        float acc = bf16_to_f32(c0) * w0 + bf16_to_f32(c1) * w1
+                  + bf16_to_f32(c2) * w2 + bf16_to_f32(c3) * w3;
+        conv_out[static_cast<int64_t>(t) * D + i] = f32_to_bf16(acc / (1.0f + __expf(-acc)));
+        c0 = c1; c1 = c2; c2 = c3;
+        if (conv_hist != nullptr) {
+            uint16_t* hb = conv_hist + static_cast<int64_t>(t) * (3 * D) + i;
+            hb[0] = c0; hb[D] = c1; hb[2 * D] = c2;
+        }
+    }
+    conv_buf[i] = c0;
+    conv_buf[D + i] = c1;
+    conv_buf[2 * D + i] = c2;
+}
+
+template <bool GATE_SIGMOID>
+__global__ void gdn_step_rmsnorm_tk_kernel(
+    const uint16_t* __restrict__ conv_out,  // [T, QKV_DIM] bf16
+    const uint16_t* __restrict__ z_bf16,    // [T, VAL_DIM] bf16
+    const uint16_t* __restrict__ b_bf16,    // [T, N_VH] bf16
+    const uint16_t* __restrict__ a_bf16,    // [T, N_VH] bf16
+    const float* __restrict__ a_exp_neg,    // [N_VH] fp32
+    const float* __restrict__ dt_bias,      // [N_VH] fp32
+    const float* __restrict__ norm_w,       // [128] fp32
+    float* __restrict__ S,                  // [N_VH, 128, 128] fp32
+    float* __restrict__ S_hist,             // optional [T, N_VH, 128, 128] fp32
+    uint16_t* __restrict__ out_core,        // [T, VAL_DIM] bf16
+    float eps, int T, int KEY_DIM, int VAL_DIM, int QKV_DIM, int N_VH, int REP
+) {
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_red[4];
+
+    const int h = blockIdx.x;
+    const int kh = h / REP;
+    const int v = threadIdx.x;
+    const int wid = v >> 5;
+    const int lane = v & 31;
+
+    float* S_h = S + static_cast<int64_t>(h) * (128 * 128) + v;
+    const float a_neg = a_exp_neg[h];
+    const float dt_b = dt_bias[h];
+    const float nw = norm_w[v];
+
+    for (int t = 0; t < T; ++t) {
+        const uint16_t* co = conv_out + static_cast<int64_t>(t) * QKV_DIM;
+        float qv = bf16_to_f32(co[kh * 128 + v]);
+        float kv = bf16_to_f32(co[KEY_DIM + kh * 128 + v]);
+        float q2 = wave32_sum(qv * qv);
+        float k2 = wave32_sum(kv * kv);
+        if (lane == 0) s_red[wid] = q2;
+        __syncthreads();
+        float q_norm = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + 1e-6f) * 0.08838834764831845f;
+        __syncthreads();
+        if (lane == 0) s_red[wid] = k2;
+        __syncthreads();
+        float k_norm = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + 1e-6f);
+        s_q[v] = qv * q_norm;
+        s_k[v] = kv * k_norm;
+        __syncthreads();
+
+        float b_raw = bf16_to_f32(b_bf16[static_cast<int64_t>(t) * N_VH + h]);
+        float a_raw = bf16_to_f32(a_bf16[static_cast<int64_t>(t) * N_VH + h]) + dt_b;
+        float sp = (a_raw > 20.0f) ? a_raw : logf(1.0f + __expf(a_raw));
+        float dec_t = __expf(a_neg * sp);
+        float beta_t = 1.0f / (1.0f + __expf(-b_raw));
+        float v_t = bf16_to_f32(co[2 * KEY_DIM + h * 128 + v]);
+
+        float kv_mem = 0.0f;
+        #pragma unroll 4
+        for (int k = 0; k < 128; ++k) {
+            kv_mem = fmaf(S_h[k * 128], s_k[k], kv_mem);
+        }
+        kv_mem *= dec_t;
+        float delta = (v_t - kv_mem) * beta_t;
+
+        float out_v = 0.0f;
+        float* Sh_t = (S_hist != nullptr)
+            ? (S_hist + (static_cast<int64_t>(t) * N_VH + h) * (128 * 128) + v)
+            : nullptr;
+        #pragma unroll 4
+        for (int k = 0; k < 128; ++k) {
+            float sv = fmaf(S_h[k * 128], dec_t, s_k[k] * delta);
+            S_h[k * 128] = sv;
+            if (Sh_t != nullptr) Sh_t[k * 128] = sv;
+            out_v = fmaf(sv, s_q[k], out_v);
+        }
+
+        float o2 = wave32_sum(out_v * out_v);
+        if (lane == 0) s_red[wid] = o2;
+        __syncthreads();
+        float inv_rms = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + eps);
+        float o_norm = bf16_to_f32(f32_to_bf16(out_v * inv_rms));
+        float zv = bf16_to_f32(z_bf16[static_cast<int64_t>(t) * VAL_DIM + h * 128 + v]);
+        float sig = 1.0f / (1.0f + __expf(-zv));
+        float gate = GATE_SIGMOID ? sig : (zv * sig);
+        out_core[static_cast<int64_t>(t) * VAL_DIM + h * 128 + v] = f32_to_bf16(o_norm * nw * gate);
+        __syncthreads();
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 7. Fused Router + Shared Gate GEMV + Softmax + TopK(8) + Normalize
 //    Replaces 8 PyTorch/rocBLAS launches per MoE layer (320 launches/tok!)
@@ -877,20 +1224,76 @@ __global__ void router_gemv_f32_kernel(
     if (tid == 0) logits[row] = s_part[0] + s_part[1];
 }
 
+template <int T_ACT>
+__global__ void router_gemv_bf16_tk_kernel(
+    const uint16_t* __restrict__ x_bf16, // [T_ACT, H] bf16
+    const uint16_t* __restrict__ w_bf16, // [257, H] bf16
+    float* __restrict__ logits,          // [T_ACT, 257] fp32
+    int H
+) {
+    __shared__ float s_part[T_ACT][4];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x; // 128 threads = 4 waves x 32 lanes x 16 weights = 2048 weights/step
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const uint16_t* w_row = w_bf16 + static_cast<int64_t>(row) * H;
+    float acc[T_ACT];
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) acc[t] = 0.0f;
+
+    for (int col = tid * 16; col < H; col += 2048) {
+        int4 wv0 = load_nt_i4(w_row + col);
+        int4 wv1 = load_nt_i4(w_row + col + 8);
+        float w[16];
+        w[0]  = bf16_to_f32(static_cast<uint32_t>(wv0.x) & 0xFFFFu); w[1]  = bf16_to_f32(static_cast<uint32_t>(wv0.x) >> 16);
+        w[2]  = bf16_to_f32(static_cast<uint32_t>(wv0.y) & 0xFFFFu); w[3]  = bf16_to_f32(static_cast<uint32_t>(wv0.y) >> 16);
+        w[4]  = bf16_to_f32(static_cast<uint32_t>(wv0.z) & 0xFFFFu); w[5]  = bf16_to_f32(static_cast<uint32_t>(wv0.z) >> 16);
+        w[6]  = bf16_to_f32(static_cast<uint32_t>(wv0.w) & 0xFFFFu); w[7]  = bf16_to_f32(static_cast<uint32_t>(wv0.w) >> 16);
+        w[8]  = bf16_to_f32(static_cast<uint32_t>(wv1.x) & 0xFFFFu); w[9]  = bf16_to_f32(static_cast<uint32_t>(wv1.x) >> 16);
+        w[10] = bf16_to_f32(static_cast<uint32_t>(wv1.y) & 0xFFFFu); w[11] = bf16_to_f32(static_cast<uint32_t>(wv1.y) >> 16);
+        w[12] = bf16_to_f32(static_cast<uint32_t>(wv1.z) & 0xFFFFu); w[13] = bf16_to_f32(static_cast<uint32_t>(wv1.z) >> 16);
+        w[14] = bf16_to_f32(static_cast<uint32_t>(wv1.w) & 0xFFFFu); w[15] = bf16_to_f32(static_cast<uint32_t>(wv1.w) >> 16);
+        #pragma unroll
+        for (int t = 0; t < T_ACT; ++t) {
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * H + col);
+            const uint4 xv1 = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<int64_t>(t) * H + col + 8);
+            float a0 = fmaf(bf16_to_f32(xv0.x & 0xFFFFu), w[0],  bf16_to_f32(xv0.x >> 16) * w[1]);
+            float a1 = fmaf(bf16_to_f32(xv0.y & 0xFFFFu), w[2],  bf16_to_f32(xv0.y >> 16) * w[3]);
+            float a2 = fmaf(bf16_to_f32(xv0.z & 0xFFFFu), w[4],  bf16_to_f32(xv0.z >> 16) * w[5]);
+            float a3 = fmaf(bf16_to_f32(xv0.w & 0xFFFFu), w[6],  bf16_to_f32(xv0.w >> 16) * w[7]);
+            a0 = fmaf(bf16_to_f32(xv1.x & 0xFFFFu), w[8],  fmaf(bf16_to_f32(xv1.x >> 16), w[9],  a0));
+            a1 = fmaf(bf16_to_f32(xv1.y & 0xFFFFu), w[10], fmaf(bf16_to_f32(xv1.y >> 16), w[11], a1));
+            a2 = fmaf(bf16_to_f32(xv1.z & 0xFFFFu), w[12], fmaf(bf16_to_f32(xv1.z >> 16), w[13], a2));
+            a3 = fmaf(bf16_to_f32(xv1.w & 0xFFFFu), w[14], fmaf(bf16_to_f32(xv1.w >> 16), w[15], a3));
+            acc[t] += (a0 + a1) + (a2 + a3);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        float s = wave32_sum(acc[t]);
+        if (lane == 0) s_part[t][wid] = s;
+    }
+    __syncthreads();
+    if (tid < T_ACT) {
+        logits[tid * 257 + row] = (s_part[tid][0] + s_part[tid][1]) + (s_part[tid][2] + s_part[tid][3]);
+    }
+}
+
 __global__ void router_softmax_topk8_kernel(
-    const float* __restrict__ logits,  // [257] fp32
-    uint16_t* __restrict__ topk_w,     // [8] bf16
-    int32_t* __restrict__ topk_idx,    // [8] int32
-    uint16_t* __restrict__ sh_sig      // [1] bf16
+    const float* __restrict__ logits,  // [T, 257] fp32
+    uint16_t* __restrict__ topk_w,     // [T, 8] bf16
+    int32_t* __restrict__ topk_idx,    // [T, 8] int32
+    uint16_t* __restrict__ sh_sig      // [T, 1] bf16
 ) {
     __shared__ float s_val[256];
     __shared__ float s_red[8];
+    const int t = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
     const int wid = tid >> 5;
     const int lane = tid & 31;
+    const float* lrow = logits + static_cast<int64_t>(t) * 257;
 
-    float v = logits[tid];
-    // Wave max -> block max
+    float v = lrow[tid];
     float wm = v;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_down(wm, off, 32));
@@ -907,11 +1310,9 @@ __global__ void router_softmax_topk8_kernel(
     float bsum = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) bsum += s_red[i];
-    float p = e / bsum;
-    s_val[tid] = p;
+    s_val[tid] = e / bsum;
     __syncthreads();
 
-    // Thread 0 selects exact top-8 from 256 probs in LDS (~256*8 = 2048 ops, <1.5 us)
     if (tid == 0) {
         float w8[8];
         int i8[8];
@@ -928,39 +1329,42 @@ __global__ void router_softmax_topk8_kernel(
         }
         float wsum = (w8[0] + w8[1] + w8[2] + w8[3]) + (w8[4] + w8[5] + w8[6] + w8[7]);
         float inv_wsum = 1.0f / wsum;
+        uint16_t* tw = topk_w + static_cast<int64_t>(t) * 8;
+        int32_t* ti = topk_idx + static_cast<int64_t>(t) * 8;
         for (int k = 0; k < 8; ++k) {
-            topk_w[k] = f32_to_bf16(w8[k] * inv_wsum);
-            topk_idx[k] = i8[k];
+            tw[k] = f32_to_bf16(w8[k] * inv_wsum);
+            ti[k] = i8[k];
         }
-        float sg = logits[256];
-        sh_sig[0] = f32_to_bf16(1.0f / (1.0f + __expf(-sg)));
+        float sg = lrow[256];
+        sh_sig[t] = f32_to_bf16(1.0f / (1.0f + __expf(-sg)));
     }
 }
 
-// -----------------------------------------------------------------------------
-// 8. Fused HC Up [8192x256] + hc_mix_and_inj (eliminates up_out[8192] + Triton launch!)
-//    Each Wave32 computes all 4 lanes c=0..3 for 1 hidden channel h (0..2047)
-// -----------------------------------------------------------------------------
-__global__ void hc_up_mix_inj_t1_kernel(
-    const uint16_t* __restrict__ mix_w,   // [256] bf16
+template <int T_ACT>
+__global__ void hc_up_mix_inj_tk_kernel(
+    const uint16_t* __restrict__ mix_w,   // [T_ACT, 256] bf16
     const int8_t* __restrict__ w_up_i8,   // [4*H, 256] int8
     const __half* __restrict__ sc_up,     // [4*H] fp16
-    const uint16_t* __restrict__ h_norm,  // [4*H] bf16
-    const uint16_t* __restrict__ inj_raw, // [4] bf16
-    uint16_t* __restrict__ mixed_out,     // [H] bf16
-    uint16_t* __restrict__ inj_out,       // [4] bf16
+    const uint16_t* __restrict__ h_norm,  // [T_ACT, 4*H] bf16
+    const uint16_t* __restrict__ inj_raw, // [T_ACT, 4] bf16
+    uint16_t* __restrict__ mixed_out,     // [T_ACT, H] bf16
+    uint16_t* __restrict__ inj_out,       // [T_ACT, 4] bf16
     int H, float inv_c
 ) {
-    __shared__ float s_x[256];
+    __shared__ float s_x[T_ACT][256];
     const int tid = threadIdx.x; // 128 threads = 4 waves
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    s_x[tid] = bf16_to_f32(mix_w[tid]);
-    s_x[tid + 128] = bf16_to_f32(mix_w[tid + 128]);
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        const uint16_t* mt = mix_w + static_cast<int64_t>(t) * 256;
+        s_x[t][tid] = bf16_to_f32(mt[tid]);
+        s_x[t][tid + 128] = bf16_to_f32(mt[tid + 128]);
+    }
     __syncthreads();
 
-    if (blockIdx.x == 0 && tid < 4) {
+    if (blockIdx.x == 0 && tid < T_ACT * 4) {
         float v = bf16_to_f32(inj_raw[tid]) * inv_c;
         inj_out[tid] = f32_to_bf16(2.0f / (1.0f + __expf(-v)));
     }
@@ -968,27 +1372,30 @@ __global__ void hc_up_mix_inj_t1_kernel(
     const int h = blockIdx.x * 4 + wid;
     if (h >= H) return;
 
-    const float* xp = s_x + lane * 8;
-    float s0 = dot8_i8_f32(load_nt_i2(w_up_i8 + static_cast<int64_t>(0 * H + h) * 256 + lane * 8), xp);
-    float s1 = dot8_i8_f32(load_nt_i2(w_up_i8 + static_cast<int64_t>(1 * H + h) * 256 + lane * 8), xp);
-    float s2 = dot8_i8_f32(load_nt_i2(w_up_i8 + static_cast<int64_t>(2 * H + h) * 256 + lane * 8), xp);
-    float s3 = dot8_i8_f32(load_nt_i2(w_up_i8 + static_cast<int64_t>(3 * H + h) * 256 + lane * 8), xp);
+    int2 w0 = load_nt_i2(w_up_i8 + static_cast<int64_t>(0 * H + h) * 256 + lane * 8);
+    int2 w1 = load_nt_i2(w_up_i8 + static_cast<int64_t>(1 * H + h) * 256 + lane * 8);
+    int2 w2 = load_nt_i2(w_up_i8 + static_cast<int64_t>(2 * H + h) * 256 + lane * 8);
+    int2 w3 = load_nt_i2(w_up_i8 + static_cast<int64_t>(3 * H + h) * 256 + lane * 8);
+    float sc0 = __half2float(sc_up[0 * H + h]);
+    float sc1 = __half2float(sc_up[1 * H + h]);
+    float sc2 = __half2float(sc_up[2 * H + h]);
+    float sc3 = __half2float(sc_up[3 * H + h]);
 
-    s0 = wave32_sum(s0);
-    s1 = wave32_sum(s1);
-    s2 = wave32_sum(s2);
-    s3 = wave32_sum(s3);
-
-    if (lane == 0) {
-        float u0 = s0 * __half2float(sc_up[0 * H + h]);
-        float u1 = s1 * __half2float(sc_up[1 * H + h]);
-        float u2 = s2 * __half2float(sc_up[2 * H + h]);
-        float u3 = s3 * __half2float(sc_up[3 * H + h]);
-        float m0 = (1.0f / (1.0f + __expf(-u0))) * bf16_to_f32(h_norm[0 * H + h]);
-        float m1 = (1.0f / (1.0f + __expf(-u1))) * bf16_to_f32(h_norm[1 * H + h]);
-        float m2 = (1.0f / (1.0f + __expf(-u2))) * bf16_to_f32(h_norm[2 * H + h]);
-        float m3 = (1.0f / (1.0f + __expf(-u3))) * bf16_to_f32(h_norm[3 * H + h]);
-        mixed_out[h] = f32_to_bf16(((m0 + m1) + (m2 + m3)) * inv_c);
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        const float* xp = s_x[t] + lane * 8;
+        float s0 = wave32_sum(dot8_i8_f32(w0, xp));
+        float s1 = wave32_sum(dot8_i8_f32(w1, xp));
+        float s2 = wave32_sum(dot8_i8_f32(w2, xp));
+        float s3 = wave32_sum(dot8_i8_f32(w3, xp));
+        if (lane == 0) {
+            const uint16_t* hn = h_norm + static_cast<int64_t>(t) * (4 * H);
+            float m0 = (1.0f / (1.0f + __expf(-(s0 * sc0)))) * bf16_to_f32(hn[0 * H + h]);
+            float m1 = (1.0f / (1.0f + __expf(-(s1 * sc1)))) * bf16_to_f32(hn[1 * H + h]);
+            float m2 = (1.0f / (1.0f + __expf(-(s2 * sc2)))) * bf16_to_f32(hn[2 * H + h]);
+            float m3 = (1.0f / (1.0f + __expf(-(s3 * sc3)))) * bf16_to_f32(hn[3 * H + h]);
+            mixed_out[static_cast<int64_t>(t) * H + h] = f32_to_bf16(((m0 + m1) + (m2 + m3)) * inv_c);
+        }
     }
 }
 
@@ -2403,17 +2810,63 @@ __global__ void qwen4_rmsnorm_gated128_kernel(
 
 } // namespace
 
+template <int T_ACT>
+static void dispatch_int8_gemm_tk(
+    const uint16_t* xp, const int8_t* wp, const __half* sp, uint16_t* yp,
+    int M, int N, int silu_m, float inv_c, hipStream_t stream
+) {
+    if (N >= 4096 && (N % 4096) == 0 && M <= 512) {
+        if (silu_m > 0) {
+            int8_row_gemm_fullrow_tk_kernel<1, 8, true, T_ACT><<<M, 256, 0, stream>>>(xp, wp, sp, yp, M, N, silu_m, inv_c);
+        } else {
+            int8_row_gemm_fullrow_tk_kernel<1, 8, false, T_ACT><<<M, 256, 0, stream>>>(xp, wp, sp, yp, M, N, 0, inv_c);
+        }
+    } else if (N >= 2048 && (N % 2048) == 0) {
+        if (M >= 1024) {
+            constexpr int RPB = (T_ACT <= 4) ? 4 : 2;
+            int grid = (M + RPB - 1) / RPB;
+            if (silu_m > 0) {
+                int8_row_gemm_fullrow_tk_kernel<RPB, 4, true, T_ACT><<<grid, 128, 0, stream>>>(xp, wp, sp, yp, M, N, silu_m, inv_c);
+            } else {
+                int8_row_gemm_fullrow_tk_kernel<RPB, 4, false, T_ACT><<<grid, 128, 0, stream>>>(xp, wp, sp, yp, M, N, 0, inv_c);
+            }
+        } else {
+            if (silu_m > 0) {
+                int8_row_gemm_fullrow_tk_kernel<1, 4, true, T_ACT><<<M, 128, 0, stream>>>(xp, wp, sp, yp, M, N, silu_m, inv_c);
+            } else {
+                int8_row_gemm_fullrow_tk_kernel<1, 4, false, T_ACT><<<M, 128, 0, stream>>>(xp, wp, sp, yp, M, N, 0, inv_c);
+            }
+        }
+    } else {
+        constexpr int WARPS = 4;
+        constexpr int RPW = 2;
+        int grid = (M + WARPS * RPW - 1) / (WARPS * RPW);
+        if (silu_m > 0) {
+            int8_row_gemm_smalln_tk_kernel<WARPS, RPW, true, T_ACT><<<grid, WARPS * 32, 0, stream>>>(xp, wp, sp, yp, M, N, silu_m, inv_c);
+        } else {
+            int8_row_gemm_smalln_tk_kernel<WARPS, RPW, false, T_ACT><<<grid, WARPS * 32, 0, stream>>>(xp, wp, sp, yp, M, N, 0, inv_c);
+        }
+    }
+}
+
 torch::Tensor launch_int8_gemv(
     torch::Tensor x, torch::Tensor w_i8, torch::Tensor scale, int silu_m, float inv_c
 ) {
+    int T = x.size(0);
     int M = w_i8.size(0);
     int N = w_i8.size(1);
-    auto y = torch::empty({1, M}, x.options());
+    auto y = torch::empty({T, M}, x.options());
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
     const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
     const auto* wp = w_i8.data_ptr<int8_t>();
     const auto* sp = reinterpret_cast<const __half*>(scale.data_ptr());
     auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
+
+    if (T == 2) { dispatch_int8_gemm_tk<2>(xp, wp, sp, yp, M, N, silu_m, inv_c, stream); return y; }
+    if (T == 3) { dispatch_int8_gemm_tk<3>(xp, wp, sp, yp, M, N, silu_m, inv_c, stream); return y; }
+    if (T == 4) { dispatch_int8_gemm_tk<4>(xp, wp, sp, yp, M, N, silu_m, inv_c, stream); return y; }
+    if (T == 5) { dispatch_int8_gemm_tk<5>(xp, wp, sp, yp, M, N, silu_m, inv_c, stream); return y; }
+    if (T == 6) { dispatch_int8_gemm_tk<6>(xp, wp, sp, yp, M, N, silu_m, inv_c, stream); return y; }
 
     constexpr int WARPS = 4;
     if (N >= 4096 && (N % 4096) == 0 && M <= 512) {
@@ -2494,16 +2947,22 @@ torch::Tensor launch_int8_gemv(
 }
 
 torch::Tensor launch_int8_gemv_swiglu(torch::Tensor x, torch::Tensor w_i8, torch::Tensor scale) {
+    int T = x.size(0);
     int inter = w_i8.size(0) / 2;
     int N = w_i8.size(1);
-    auto y = torch::empty({1, inter}, x.options());
+    auto y = torch::empty({T, inter}, x.options());
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
     const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
     const auto* wp = w_i8.data_ptr<int8_t>();
     const auto* sp = reinterpret_cast<const __half*>(scale.data_ptr());
     auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
     if (N >= 2048 && (N % 2048) == 0) {
-        int8_row_gemv_swiglu_fullrow_t1_kernel<1><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
+        if (T == 1) int8_row_gemv_swiglu_fullrow_t1_kernel<1><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
+        else if (T == 2) int8_row_gemm_swiglu_fullrow_tk_kernel<2><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
+        else if (T == 3) int8_row_gemm_swiglu_fullrow_tk_kernel<3><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
+        else if (T == 4) int8_row_gemm_swiglu_fullrow_tk_kernel<4><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
+        else if (T == 5) int8_row_gemm_swiglu_fullrow_tk_kernel<5><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
+        else if (T == 6) int8_row_gemm_swiglu_fullrow_tk_kernel<6><<<inter, 128, 0, stream>>>(xp, wp, sp, yp, inter, N);
         return y;
     }
     constexpr int WARPS = 4;
@@ -2616,17 +3075,81 @@ torch::Tensor launch_gdn_decode_bt1(
     return out_core;
 }
 
-std::vector<torch::Tensor> launch_router_topk8(torch::Tensor x, torch::Tensor w_f32) {
-    int H = w_f32.size(1);
-    auto logits = torch::empty({257}, w_f32.options());
-    auto topk_w = torch::empty({1, 8}, x.options());
-    auto topk_idx = torch::empty({1, 8}, x.options().dtype(torch::kInt32));
-    auto sh_sig = torch::empty({1, 1}, x.options());
+torch::Tensor launch_gdn_verify_tk(
+    torch::Tensor conv_buf, std::optional<torch::Tensor> conv_hist,
+    torch::Tensor qkv_new, torch::Tensor w_conv_t,
+    torch::Tensor z, torch::Tensor b_raw, torch::Tensor a_raw,
+    torch::Tensor a_exp_neg, torch::Tensor dt_bias, torch::Tensor norm_w,
+    torch::Tensor S, std::optional<torch::Tensor> S_hist,
+    float eps, int n_k_heads, int n_v_heads, bool gate_sigmoid
+) {
+    int T = qkv_new.size(1);
+    int key_dim = n_k_heads * 128;
+    int val_dim = n_v_heads * 128;
+    int qkv_dim = 2 * key_dim + val_dim;
+    auto conv_out = torch::empty({T, qkv_dim}, qkv_new.options());
+    auto out_core = torch::empty({1, T, val_dim}, qkv_new.options());
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
-    router_gemv_f32_kernel<<<257, 64, 0, stream>>>(
-        reinterpret_cast<const uint16_t*>(x.data_ptr()),
-        w_f32.data_ptr<float>(), logits.data_ptr<float>(), H);
-    router_softmax_topk8_kernel<<<1, 256, 0, stream>>>(
+
+    uint16_t* ch_ptr = conv_hist ? reinterpret_cast<uint16_t*>(conv_hist->data_ptr()) : nullptr;
+    float* sh_ptr = S_hist ? S_hist->data_ptr<float>() : nullptr;
+
+    gdn_conv1d_silu_tk_kernel<<<(qkv_dim + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<uint16_t*>(conv_buf.data_ptr()),
+        ch_ptr,
+        reinterpret_cast<const uint16_t*>(qkv_new.data_ptr()),
+        reinterpret_cast<const uint16_t*>(w_conv_t.data_ptr()),
+        reinterpret_cast<uint16_t*>(conv_out.data_ptr()),
+        T, qkv_dim);
+
+    int rep = n_v_heads / n_k_heads;
+    if (gate_sigmoid) {
+        gdn_step_rmsnorm_tk_kernel<true><<<n_v_heads, 128, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(conv_out.data_ptr()),
+            reinterpret_cast<const uint16_t*>(z.data_ptr()),
+            reinterpret_cast<const uint16_t*>(b_raw.data_ptr()),
+            reinterpret_cast<const uint16_t*>(a_raw.data_ptr()),
+            a_exp_neg.data_ptr<float>(), dt_bias.data_ptr<float>(), norm_w.data_ptr<float>(),
+            S.data_ptr<float>(), sh_ptr, reinterpret_cast<uint16_t*>(out_core.data_ptr()),
+            eps, T, key_dim, val_dim, qkv_dim, n_v_heads, rep);
+    } else {
+        gdn_step_rmsnorm_tk_kernel<false><<<n_v_heads, 128, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(conv_out.data_ptr()),
+            reinterpret_cast<const uint16_t*>(z.data_ptr()),
+            reinterpret_cast<const uint16_t*>(b_raw.data_ptr()),
+            reinterpret_cast<const uint16_t*>(a_raw.data_ptr()),
+            a_exp_neg.data_ptr<float>(), dt_bias.data_ptr<float>(), norm_w.data_ptr<float>(),
+            S.data_ptr<float>(), sh_ptr, reinterpret_cast<uint16_t*>(out_core.data_ptr()),
+            eps, T, key_dim, val_dim, qkv_dim, n_v_heads, rep);
+    }
+    return out_core;
+}
+
+std::vector<torch::Tensor> launch_router_topk8(torch::Tensor x, torch::Tensor w) {
+    int T = x.size(0);
+    int H = w.size(1);
+    auto logits = torch::empty({T, 257}, x.options().dtype(torch::kFloat32));
+    auto topk_w = torch::empty({T, 8}, x.options());
+    auto topk_idx = torch::empty({T, 8}, x.options().dtype(torch::kInt32));
+    auto sh_sig = torch::empty({T, 1}, x.options());
+    hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
+    if (w.dtype() == torch::kBFloat16 && (H % 2048) == 0) {
+        const auto* wp = reinterpret_cast<const uint16_t*>(w.data_ptr());
+        if (T == 1) router_gemv_bf16_tk_kernel<1><<<257, 128, 0, stream>>>(xp, wp, logits.data_ptr<float>(), H);
+        else if (T == 2) router_gemv_bf16_tk_kernel<2><<<257, 128, 0, stream>>>(xp, wp, logits.data_ptr<float>(), H);
+        else if (T == 3) router_gemv_bf16_tk_kernel<3><<<257, 128, 0, stream>>>(xp, wp, logits.data_ptr<float>(), H);
+        else if (T == 4) router_gemv_bf16_tk_kernel<4><<<257, 128, 0, stream>>>(xp, wp, logits.data_ptr<float>(), H);
+        else if (T == 5) router_gemv_bf16_tk_kernel<5><<<257, 128, 0, stream>>>(xp, wp, logits.data_ptr<float>(), H);
+        else if (T == 6) router_gemv_bf16_tk_kernel<6><<<257, 128, 0, stream>>>(xp, wp, logits.data_ptr<float>(), H);
+    } else {
+        for (int t = 0; t < T; ++t) {
+            router_gemv_f32_kernel<<<257, 64, 0, stream>>>(
+                xp + static_cast<int64_t>(t) * H,
+                w.data_ptr<float>(), logits.data_ptr<float>() + static_cast<int64_t>(t) * 257, H);
+        }
+    }
+    router_softmax_topk8_kernel<<<T, 256, 0, stream>>>(
         logits.data_ptr<float>(),
         reinterpret_cast<uint16_t*>(topk_w.data_ptr()),
         topk_idx.data_ptr<int32_t>(),
@@ -2638,18 +3161,24 @@ std::vector<torch::Tensor> launch_hc_up_mix_inj(
     torch::Tensor mix_w, torch::Tensor w_up_i8, torch::Tensor sc_up,
     torch::Tensor h_norm, torch::Tensor inj_raw, int H, float inv_c
 ) {
-    auto mixed = torch::empty({1, 1, H}, mix_w.options());
-    auto inj = torch::empty({1, 1, 4}, mix_w.options());
+    int T = mix_w.size(1);
+    auto mixed = torch::empty({1, T, H}, mix_w.options());
+    auto inj = torch::empty({1, T, 4}, mix_w.options());
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
-    hc_up_mix_inj_t1_kernel<<<(H + 3) / 4, 128, 0, stream>>>(
-        reinterpret_cast<const uint16_t*>(mix_w.data_ptr()),
-        w_up_i8.data_ptr<int8_t>(),
-        reinterpret_cast<const __half*>(sc_up.data_ptr()),
-        reinterpret_cast<const uint16_t*>(h_norm.data_ptr()),
-        reinterpret_cast<const uint16_t*>(inj_raw.data_ptr()),
-        reinterpret_cast<uint16_t*>(mixed.data_ptr()),
-        reinterpret_cast<uint16_t*>(inj.data_ptr()),
-        H, inv_c);
+    const auto* mp = reinterpret_cast<const uint16_t*>(mix_w.data_ptr());
+    const auto* wp = w_up_i8.data_ptr<int8_t>();
+    const auto* sp = reinterpret_cast<const __half*>(sc_up.data_ptr());
+    const auto* hp = reinterpret_cast<const uint16_t*>(h_norm.data_ptr());
+    const auto* irp = reinterpret_cast<const uint16_t*>(inj_raw.data_ptr());
+    auto* mop = reinterpret_cast<uint16_t*>(mixed.data_ptr());
+    auto* iop = reinterpret_cast<uint16_t*>(inj.data_ptr());
+    int grid = (H + 3) / 4;
+    if (T == 1) hc_up_mix_inj_tk_kernel<1><<<grid, 128, 0, stream>>>(mp, wp, sp, hp, irp, mop, iop, H, inv_c);
+    else if (T == 2) hc_up_mix_inj_tk_kernel<2><<<grid, 128, 0, stream>>>(mp, wp, sp, hp, irp, mop, iop, H, inv_c);
+    else if (T == 3) hc_up_mix_inj_tk_kernel<3><<<grid, 128, 0, stream>>>(mp, wp, sp, hp, irp, mop, iop, H, inv_c);
+    else if (T == 4) hc_up_mix_inj_tk_kernel<4><<<grid, 128, 0, stream>>>(mp, wp, sp, hp, irp, mop, iop, H, inv_c);
+    else if (T == 5) hc_up_mix_inj_tk_kernel<5><<<grid, 128, 0, stream>>>(mp, wp, sp, hp, irp, mop, iop, H, inv_c);
+    else if (T == 6) hc_up_mix_inj_tk_kernel<6><<<grid, 128, 0, stream>>>(mp, wp, sp, hp, irp, mop, iop, H, inv_c);
     return {mixed, inj};
 }
 
@@ -3140,7 +3669,14 @@ torch::Tensor launch_gdn_decode_bt1(
     torch::Tensor z, torch::Tensor b_raw, torch::Tensor a_raw,
     torch::Tensor a_exp_neg, torch::Tensor dt_bias, torch::Tensor norm_w,
     torch::Tensor S, float eps, int n_k_heads, int n_v_heads, bool gate_sigmoid);
-std::vector<torch::Tensor> launch_router_topk8(torch::Tensor x, torch::Tensor w_f32);
+torch::Tensor launch_gdn_verify_tk(
+    torch::Tensor conv_buf, std::optional<torch::Tensor> conv_hist,
+    torch::Tensor qkv_new, torch::Tensor w_conv_t,
+    torch::Tensor z, torch::Tensor b_raw, torch::Tensor a_raw,
+    torch::Tensor a_exp_neg, torch::Tensor dt_bias, torch::Tensor norm_w,
+    torch::Tensor S, std::optional<torch::Tensor> S_hist,
+    float eps, int n_k_heads, int n_v_heads, bool gate_sigmoid);
+std::vector<torch::Tensor> launch_router_topk8(torch::Tensor x, torch::Tensor w);
 std::vector<torch::Tensor> launch_hc_up_mix_inj(
     torch::Tensor mix_w, torch::Tensor w_up_i8, torch::Tensor sc_up,
     torch::Tensor h_norm, torch::Tensor inj_raw, int H, float inv_c);
@@ -3197,6 +3733,7 @@ std::vector<torch::Tensor> plan_moe_chunks_cpp(torch::Tensor counts_gpu, int b_e
                 "launch_moe_swiglu_fwht512",
                 "launch_moe_weighted_sum_add",
                 "launch_gdn_decode_bt1",
+                "launch_gdn_verify_tk",
                 "launch_router_topk8",
                 "launch_hc_up_mix_inj",
                 "launch_write_kv_q8_t1",
@@ -3240,7 +3777,8 @@ def hip_int8_row_gemv(
     orig = x.shape[:-1]
     n = int(x.shape[-1])
     x2 = x.reshape(-1, n)
-    if x2.shape[0] != 1 or (n % 8) != 0 or (n >= 512 and (n % 16) != 0):
+    t = int(x2.shape[0])
+    if t < 1 or t > 6 or (n % 8) != 0 or (n >= 512 and (n % 16) != 0):
         return None
     y = mod.launch_int8_gemv(x2.contiguous(), w_i8, scale, int(silu_m), float(inv_c))
     return y.reshape(*orig, int(w_i8.shape[0]))
@@ -3253,7 +3791,12 @@ def hip_int8_row_gemv_swiglu(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.T
     orig = x.shape[:-1]
     n = int(x.shape[-1])
     x2 = x.reshape(-1, n)
-    if x2.shape[0] != 1 or n < 512 or n > 4096 or (n % 16) != 0:
+    t = int(x2.shape[0])
+    if t < 1 or t > 6 or (n % 16) != 0:
+        return None
+    if t > 1 and (n < 2048 or (n % 2048) != 0):
+        return None
+    if t == 1 and (n < 512 or n > 4096):
         return None
     y = mod.launch_int8_gemv_swiglu(x2.contiguous(), w_i8, scale)
     return y.reshape(*orig, int(w_i8.shape[0]) // 2)

@@ -638,8 +638,9 @@ class PackedQwen4MoE:
         self.is_split = bool(layer_meta.get("is_split", False))
         pref = prefix or f"model.language_model.layers.{layer_idx}"
 
-        router_w = steering[f"{pref}.mlp.gate.weight"].to(device=device, dtype=torch.float32)
-        shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"].to(device=device, dtype=torch.float32)
+        r_dtype = torch.bfloat16 if (device.type == "cuda" and steering[f"{pref}.mlp.gate.weight"].dtype == torch.bfloat16) else torch.float32
+        router_w = steering[f"{pref}.mlp.gate.weight"].to(device=device, dtype=r_dtype)
+        shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"].to(device=device, dtype=r_dtype)
         self.router_and_sh_gate_w = torch.cat([router_w, shared_gate_w], dim=0).contiguous()
         self.shared_gate_w = self.router_and_sh_gate_w[-1:]
 
@@ -902,7 +903,7 @@ class PackedQwen4MoE:
         K = self.cfg.num_experts_per_tok
         hip_mod = get_hip_qwen4() if x.is_cuda else None
         if (
-            hip_mod is not None and N == 1 and x.dtype == torch.bfloat16
+            hip_mod is not None and 1 <= N <= 6 and x.dtype == torch.bfloat16
             and self.E == 256 and K == 8 and self.cfg.norm_topk_prob
         ):
             topk_w, topk_idx, sh_gate_sig = hip_mod.launch_router_topk8(x.contiguous(), self.router_and_sh_gate_w)
@@ -914,7 +915,7 @@ class PackedQwen4MoE:
                 sh = self.shared_down(F.silu(sh_g) * sh_u) * sh_gate_sig
         else:
             # Fused router + shared expert gate in one FP32 GEMV
-            rg = F.linear(x.float(), self.router_and_sh_gate_w)
+            rg = F.linear(x.float(), self.router_and_sh_gate_w.float())
             logits = rg[:, :-1]
             sh_gate_sig = torch.sigmoid(rg[:, -1:]).to(x.dtype)
 
@@ -1194,7 +1195,7 @@ class Qwen4GatedResidual:
             if (
                 hip_mod is not None and self.use_combine and self.hc_count == 4
                 and self._down_m == 256 and h_norm.dtype == torch.bfloat16
-                and h_norm.ndim == 3 and h_norm.shape[0] == 1 and h_norm.shape[1] == 1
+                and h_norm.ndim == 3 and h_norm.shape[0] == 1 and 1 <= h_norm.shape[1] <= 6
             ):
                 mixed, inj = hip_mod.launch_hc_up_mix_inj(
                     mix_w.contiguous(), self._up_i8, self._up_sc,
@@ -1883,25 +1884,46 @@ class Qwen4DecoderLayer:
                 )
                 return int8_row_gemv(core, self._gdn_out_i8, self._gdn_out_sc) if self._gdn_out_i8 is not None else self.out_proj(core)
             if B == 1 and 2 <= T <= 6:
-                core = fused_qwen4_deltanet_verify_tk(
-                    cache.gdn_conv[self.layer_idx],
-                    cache.gdn_conv_hist.get(self.layer_idx) if record_hist else None,
-                    mixed_qkv,
-                    self.conv_w_t,
-                    z_raw,
-                    b_p,
-                    a_p,
-                    self.A_exp_neg,
-                    self.dt_bias,
-                    self.gdn_norm_w_f32,
-                    self.cfg.rms_norm_eps,
-                    cache.gdn_rec[self.layer_idx],
-                    cache.gdn_rec_hist.get(self.layer_idx) if record_hist else None,
-                    n_k_heads=self.cfg.linear_num_key_heads,
-                    n_v_heads=self.cfg.linear_num_value_heads,
-                    head_dim=self.cfg.linear_key_head_dim,
-                    gate_sigmoid=(self.cfg.output_gate_type == "sigmoid"),
-                )
+                hip_mod = get_hip_qwen4()
+                if hip_mod is not None and self.cfg.linear_key_head_dim == 128 and self.cfg.linear_value_head_dim == 128:
+                    core = hip_mod.launch_gdn_verify_tk(
+                        cache.gdn_conv[self.layer_idx],
+                        cache.gdn_conv_hist.get(self.layer_idx) if record_hist else None,
+                        mixed_qkv.contiguous(),
+                        self.conv_w_t,
+                        z_raw.contiguous(),
+                        b_p.contiguous(),
+                        a_p.contiguous(),
+                        self.A_exp_neg,
+                        self.dt_bias,
+                        self.gdn_norm_w_f32,
+                        cache.gdn_rec[self.layer_idx],
+                        cache.gdn_rec_hist.get(self.layer_idx) if record_hist else None,
+                        float(self.cfg.rms_norm_eps),
+                        self.cfg.linear_num_key_heads,
+                        self.cfg.linear_num_value_heads,
+                        self.cfg.output_gate_type == "sigmoid",
+                    )
+                else:
+                    core = fused_qwen4_deltanet_verify_tk(
+                        cache.gdn_conv[self.layer_idx],
+                        cache.gdn_conv_hist.get(self.layer_idx) if record_hist else None,
+                        mixed_qkv,
+                        self.conv_w_t,
+                        z_raw,
+                        b_p,
+                        a_p,
+                        self.A_exp_neg,
+                        self.dt_bias,
+                        self.gdn_norm_w_f32,
+                        self.cfg.rms_norm_eps,
+                        cache.gdn_rec[self.layer_idx],
+                        cache.gdn_rec_hist.get(self.layer_idx) if record_hist else None,
+                        n_k_heads=self.cfg.linear_num_key_heads,
+                        n_v_heads=self.cfg.linear_num_value_heads,
+                        head_dim=self.cfg.linear_key_head_dim,
+                        gate_sigmoid=(self.cfg.output_gate_type == "sigmoid"),
+                    )
                 return int8_row_gemv(core, self._gdn_out_i8, self._gdn_out_sc) if self._gdn_out_i8 is not None else self.out_proj(core)
 
         if (
