@@ -575,6 +575,7 @@ class PackedQwen4LMHead:
                     self._hip_lm_s_in = torch.stack(q_s_in, dim=0).contiguous()
                 self._hip_lm_ready = True
         self._cg_argmax_t1: tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor] | None = None
+        self._cg_fwd_t1: tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor] | None = None
 
     def _forward_fast_t14(self, x2: torch.Tensor, T: int) -> torch.Tensor:
         if self._hip_lm_ready and 1 <= T <= 6:
@@ -649,6 +650,25 @@ class PackedQwen4LMHead:
         x2 = x.reshape(-1, self.D)
         T = int(x2.shape[0])
         if (self._hip_lm_ready or self._fast_groups) and x.is_cuda and T <= 6:
+            if T == 1 and not torch.cuda.is_current_stream_capturing():
+                if self._cg_fwd_t1 is None:
+                    x_in = torch.empty((1, self.D), dtype=x2.dtype, device=x.device)
+                    x_in.copy_(x2)
+                    s_cap = _get_cg_capture_stream(x.device)
+                    s_cap.wait_stream(torch.cuda.current_stream(x.device))
+                    with torch.cuda.stream(s_cap):
+                        for _ in range(2):
+                            _ = self._forward_fast_t14(x_in, 1)
+                    torch.cuda.current_stream(x.device).wait_stream(s_cap)
+                    torch.cuda.synchronize(x.device)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=s_cap):
+                        y_out = self._forward_fast_t14(x_in, 1)
+                    self._cg_fwd_t1 = (g, x_in, y_out)
+                g, x_in, y_out = self._cg_fwd_t1
+                x_in.copy_(x2, non_blocking=True)
+                g.replay()
+                return y_out.reshape(*orig, self.V)
             return self._forward_fast_t14(x2, T).reshape(*orig, self.V)
 
         logits = torch.empty((T, self.V), dtype=torch.float32, device=x.device)
@@ -3092,6 +3112,49 @@ def _sampling_probs(logits: torch.Tensor, temp: float, top_p: float, top_k: int)
     return probs
 
 
+def _sample_and_probs(
+    logits: torch.Tensor, temp: float, top_p: float, top_k: int,
+    *, generator: torch.Generator | None = None,
+) -> tuple[int, torch.Tensor]:
+    if (
+        logits.ndim == 1
+        and 0 < top_k < logits.shape[-1] - 1
+        and top_k <= 256
+        and torch.finfo(torch.float32).tiny <= temp <= torch.finfo(torch.float32).max
+    ):
+        vals, idx = logits.float().topk(top_k + 1, dim=-1, largest=True, sorted=True)
+        u_t = torch.rand((), dtype=torch.float32, device=logits.device, generator=generator)
+        vals_c = vals.cpu()
+        if float(vals_c[top_k - 1]) > float(vals_c[top_k]):
+            kv = vals[:top_k]
+            ki = idx[:top_k]
+            kv = kv - kv[:1]
+            kp = F.softmax(kv / temp, dim=-1, dtype=torch.float32)
+            if 0.0 < top_p < 1.0:
+                if bool((vals_c[:top_k - 1] > vals_c[1:top_k]).all()):
+                    kp = kp.masked_fill(kp.cumsum(dim=-1) - kp > top_p, 0.0)
+                    kp = kp / kp.sum(dim=-1, keepdim=True)
+                else:
+                    order = ki.argsort(dim=-1, stable=True)
+                    kp_o = kp.gather(-1, order)
+                    ki_o = ki.gather(-1, order)
+                    ranked, r_idx = kp_o.sort(dim=-1, descending=True, stable=True)
+                    ranked.masked_fill_(ranked.cumsum(dim=-1) - ranked > top_p, 0.0)
+                    ranked.div_(ranked.sum(dim=-1, keepdim=True))
+                    kp = ranked
+                    ki = ki_o.gather(-1, r_idx)
+            probs = torch.zeros_like(logits, dtype=torch.float32)
+            probs.scatter_(-1, ki, kp)
+            kp_c = kp.cpu()
+            nz = kp_c > 0
+            cdf = kp_c[nz].cumsum(dim=-1)
+            cdf[-1] = 1.0
+            pick = int(torch.searchsorted(cdf, float(u_t.item()), right=True).item())
+            return int(ki.cpu()[nz][pick].item()), probs
+    probs = _sampling_probs(logits, temp, top_p, top_k)
+    return int(torch.multinomial(probs, 1, generator=generator).item()), probs
+
+
 def _sample_next(
     logits: torch.Tensor, temp: float = 0.0, top_p: float = 1.0, top_k: int = 0,
     *, generator: torch.Generator | None = None,
@@ -3340,10 +3403,8 @@ def stream_qwen4_cuda(
                         mixed = h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
                     if sampled:
                         # The next native graph replay can overwrite mixed. Keep only the new softmax row.
-                        q = _sampling_probs(model.lm_head(mixed)[0, -1], temp, top_p, top_k)
+                        t_d, q = _sample_and_probs(model.lm_head(mixed)[0, -1], temp, top_p, top_k, generator=generator)
                         draft_probs.append(q)
-                        # The packed embedding and target n-gram lookup both consume host token IDs.
-                        t_d = int(torch.multinomial(q, 1, generator=generator).item())
                     else:
                         t_d = model.lm_head.argmax_t1(mixed)
                     draft_ids.append(t_d)

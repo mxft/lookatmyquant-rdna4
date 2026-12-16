@@ -796,6 +796,252 @@ __device__ __forceinline__ float decode_chunk16(
     return (a0 + a1) + (a2 + a3);
 }
 
+template <int SLAB>
+__device__ __forceinline__ float decode_chunk16_lds(
+    const uint32_t* __restrict__ s_row,
+    int c, int nch,
+    const __half* __restrict__ lut_ptr,
+    float4 x0, float4 x1, float4 x2, float4 x3
+) {
+    constexpr int CH_BITS = (SLAB == 0) ? 24 : (SLAB == 1) ? 32 : (SLAB == 2) ? 36 : (SLAB == 3) ? 40 :
+                            (SLAB == 4) ? 44 : (SLAB == 5) ? 48 : (SLAB == 6) ? 56 : 64;
+    int rchunk = nch - 1 - c;
+    int bit_base = rchunk * CH_BITS;
+    int wbase = bit_base >> 5;
+
+    uint32_t w0 = s_row[wbase];
+    uint32_t w1 = s_row[wbase + 1];
+    uint32_t w2 = 0u;
+    if constexpr (CH_BITS > 32 || (CH_BITS % 32 != 0)) {
+        w2 = s_row[wbase + 2];
+    }
+    if constexpr (CH_BITS % 32 != 0) {
+        uint32_t w3 = (CH_BITS >= 44) ? s_row[wbase + 3] : 0u;
+        uint32_t shift = static_cast<uint32_t>(bit_base & 31);
+        w0 = align_u32(w0, w1, shift);
+        w1 = align_u32(w1, w2, shift);
+        w2 = align_u32(w2, w3, shift);
+    }
+
+    constexpr int OFF[8][16] = {
+        {23,21,20,18,17,15,14,12,11, 9, 8, 6, 5, 3, 2, 0},
+        {30,28,26,24,22,20,18,16,14,12,10, 8, 6, 4, 2, 0},
+        {34,32,30,27,25,23,21,18,16,14,12, 9, 7, 5, 3, 0},
+        {38,35,33,30,28,25,23,20,18,15,13,10, 8, 5, 3, 0},
+        {42,39,36,33,31,28,25,22,20,17,14,11, 9, 6, 3, 0},
+        {45,42,39,36,33,30,27,24,21,18,15,12, 9, 6, 3, 0},
+        {53,49,46,42,39,35,32,28,25,21,18,14,11, 7, 4, 0},
+        {60,56,52,48,44,40,36,32,28,24,20,16,12, 8, 4, 0},
+    };
+
+    float a0 = __half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][0])])  * x0.x;
+    float a1 = __half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][1])])  * x0.y;
+    float a2 = __half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][2])])  * x0.z;
+    float a3 = __half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][3])])  * x0.w;
+    a0 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][4])]),  x1.x, a0);
+    a1 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][5])]),  x1.y, a1);
+    a2 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][6])]),  x1.z, a2);
+    a3 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][7])]),  x1.w, a3);
+    a0 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][8])]),  x2.x, a0);
+    a1 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][9])]),  x2.y, a1);
+    a2 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][10])]), x2.z, a2);
+    a3 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][11])]), x2.w, a3);
+    a0 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][12])]), x3.x, a0);
+    a1 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][13])]), x3.y, a1);
+    a2 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][14])]), x3.z, a2);
+    a3 = fmaf(__half2float(lut_ptr[extract_12(w0, w1, w2, OFF[SLAB][15])]), x3.w, a3);
+    return (a0 + a1) + (a2 + a3);
+}
+
+template <int SLAB>
+__device__ __forceinline__ void run_slab_fullrow_n2048(
+    const uint32_t* __restrict__ codes,
+    const __half* __restrict__ scales,
+    const __half* __restrict__ lut_ptr,
+    const float* __restrict__ xrow,
+    float* __restrict__ y_slot,
+    uint32_t s_words[4][260],
+    float s_red[4][4],
+    int e, int row0, int M, int tid, int wid, int lane
+) {
+    constexpr int CH_BITS = (SLAB == 0) ? 24 : (SLAB == 1) ? 32 : (SLAB == 2) ? 36 : (SLAB == 3) ? 40 :
+                            (SLAB == 4) ? 44 : (SLAB == 5) ? 48 : (SLAB == 6) ? 56 : 64;
+    constexpr int wpr = (128 * CH_BITS) >> 5;
+    constexpr int wpr4 = wpr >> 2;
+
+    // All 4 waves cooperatively load 4 rows in parallel via coalesced 128-bit NT loads!
+    int row_load = row0 + wid;
+    if (row_load < M) {
+        const uint32_t* rb = codes + (static_cast<int64_t>(e) * M + row_load) * wpr;
+        #pragma unroll
+        for (int i = lane; i < wpr4; i += 32) {
+            int4 w4 = load_nt_i4(rb + i * 4);
+            s_words[wid][i * 4 + 0] = static_cast<uint32_t>(w4.x);
+            s_words[wid][i * 4 + 1] = static_cast<uint32_t>(w4.y);
+            s_words[wid][i * 4 + 2] = static_cast<uint32_t>(w4.z);
+            s_words[wid][i * 4 + 3] = static_cast<uint32_t>(w4.w);
+        }
+        if (lane < 3) s_words[wid][wpr + lane] = 0u;
+    }
+    __syncthreads();
+
+    const float4 x0 = *reinterpret_cast<const float4*>(xrow + (tid << 4));
+    const float4 x1 = *reinterpret_cast<const float4*>(xrow + (tid << 4) + 4);
+    const float4 x2 = *reinterpret_cast<const float4*>(xrow + (tid << 4) + 8);
+    const float4 x3 = *reinterpret_cast<const float4*>(xrow + (tid << 4) + 12);
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float acc = (row0 + r < M) ? decode_chunk16_lds<SLAB>(s_words[r], tid, 128, lut_ptr, x0, x1, x2, x3) : 0.0f;
+        float s = wave32_sum(acc);
+        if (lane == 0) s_red[r][wid] = s;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        int row = row0 + tid;
+        if (row < M) {
+            float tot = (s_red[tid][0] + s_red[tid][1]) + (s_red[tid][2] + s_red[tid][3]);
+            y_slot[row] = tot * __half2float(scales[static_cast<int64_t>(e) * M + row]);
+        }
+    }
+}
+
+__global__ void moe_rtr_fullrow_n2048_kernel(
+    const float* __restrict__ X,
+    const int32_t* __restrict__ EIDS,
+    const int32_t* __restrict__ SLAB_OF,
+    const int32_t* __restrict__ LOC_OF,
+    float* __restrict__ Y,
+    const uint32_t* __restrict__ C0, const __half* __restrict__ S0, const __half* __restrict__ T0,
+    const uint32_t* __restrict__ C1, const __half* __restrict__ S1, const __half* __restrict__ T1,
+    const uint32_t* __restrict__ C2, const __half* __restrict__ S2, const __half* __restrict__ T2,
+    const uint32_t* __restrict__ C3, const __half* __restrict__ S3, const __half* __restrict__ T3,
+    const uint32_t* __restrict__ C4, const __half* __restrict__ S4, const __half* __restrict__ T4,
+    const uint32_t* __restrict__ C5, const __half* __restrict__ S5, const __half* __restrict__ T5,
+    const uint32_t* __restrict__ C6, const __half* __restrict__ S6, const __half* __restrict__ T6,
+    const uint32_t* __restrict__ C7, const __half* __restrict__ S7, const __half* __restrict__ T7,
+    int M, int x_div, int64_t stride_x, int64_t stride_y
+) {
+    __shared__ uint32_t s_words[4][260];
+    __shared__ float s_red[4][4];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = blockIdx.y;
+    const int row0 = blockIdx.x * 4;
+    if (row0 >= M) return;
+
+    const int eid = EIDS[slot];
+    const int slab = SLAB_OF[eid];
+    const int loc = LOC_OF[eid];
+    const float* xrow = X + static_cast<int64_t>(slot / x_div) * stride_x;
+    float* y_slot = Y + static_cast<int64_t>(slot) * stride_y;
+
+    switch (slab) {
+        case 0: run_slab_fullrow_n2048<0>(C0, S0, T0, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+        case 1: run_slab_fullrow_n2048<1>(C1, S1, T1, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+        case 2: run_slab_fullrow_n2048<2>(C2, S2, T2, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+        case 3: run_slab_fullrow_n2048<3>(C3, S3, T3, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+        case 4: run_slab_fullrow_n2048<4>(C4, S4, T4, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+        case 5: run_slab_fullrow_n2048<5>(C5, S5, T5, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+        case 6: run_slab_fullrow_n2048<6>(C6, S6, T6, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+        default: run_slab_fullrow_n2048<7>(C7, S7, T7, xrow, y_slot, s_words, s_red, loc, row0, M, tid, wid, lane); break;
+    }
+}
+
+template <int SLAB>
+__device__ __forceinline__ void run_slab_fullrow_n512(
+    const uint32_t* __restrict__ codes,
+    const __half* __restrict__ scales,
+    const __half* __restrict__ lut_ptr,
+    const float* __restrict__ xrow,
+    float* __restrict__ y_slot,
+    uint32_t s_words[4][4][68],
+    int e, int row0, int M, int wid, int lane
+) {
+    constexpr int CH_BITS = (SLAB == 0) ? 24 : (SLAB == 1) ? 32 : (SLAB == 2) ? 36 : (SLAB == 3) ? 40 :
+                            (SLAB == 4) ? 44 : (SLAB == 5) ? 48 : (SLAB == 6) ? 56 : 64;
+    constexpr int wpr = (32 * CH_BITS) >> 5;
+    constexpr int wpr4 = wpr >> 2;
+
+    // Issue all 4 rows' coalesced 128-bit NT loads together into this wave's LDS slice!
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int row = row0 + r;
+        if (row < M) {
+            const uint32_t* rb = codes + (static_cast<int64_t>(e) * M + row) * wpr;
+            if (lane < wpr4) {
+                int4 w4 = load_nt_i4(rb + lane * 4);
+                s_words[wid][r][lane * 4 + 0] = static_cast<uint32_t>(w4.x);
+                s_words[wid][r][lane * 4 + 1] = static_cast<uint32_t>(w4.y);
+                s_words[wid][r][lane * 4 + 2] = static_cast<uint32_t>(w4.z);
+                s_words[wid][r][lane * 4 + 3] = static_cast<uint32_t>(w4.w);
+            }
+            if (lane < 3) s_words[wid][r][wpr + lane] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const float4 x0 = *reinterpret_cast<const float4*>(xrow + (lane << 4));
+    const float4 x1 = *reinterpret_cast<const float4*>(xrow + (lane << 4) + 4);
+    const float4 x2 = *reinterpret_cast<const float4*>(xrow + (lane << 4) + 8);
+    const float4 x3 = *reinterpret_cast<const float4*>(xrow + (lane << 4) + 12);
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int row = row0 + r;
+        if (row < M) {
+            float acc = decode_chunk16_lds<SLAB>(s_words[wid][r], lane, 32, lut_ptr, x0, x1, x2, x3);
+            float s = wave32_sum(acc);
+            if (lane == 0) {
+                y_slot[row] = s * __half2float(scales[static_cast<int64_t>(e) * M + row]);
+            }
+        }
+    }
+}
+
+__global__ void moe_rtr_fullrow_n512_kernel(
+    const float* __restrict__ X,
+    const int32_t* __restrict__ EIDS,
+    const int32_t* __restrict__ SLAB_OF,
+    const int32_t* __restrict__ LOC_OF,
+    float* __restrict__ Y,
+    const uint32_t* __restrict__ C0, const __half* __restrict__ S0, const __half* __restrict__ T0,
+    const uint32_t* __restrict__ C1, const __half* __restrict__ S1, const __half* __restrict__ T1,
+    const uint32_t* __restrict__ C2, const __half* __restrict__ S2, const __half* __restrict__ T2,
+    const uint32_t* __restrict__ C3, const __half* __restrict__ S3, const __half* __restrict__ T3,
+    const uint32_t* __restrict__ C4, const __half* __restrict__ S4, const __half* __restrict__ T4,
+    const uint32_t* __restrict__ C5, const __half* __restrict__ S5, const __half* __restrict__ T5,
+    const uint32_t* __restrict__ C6, const __half* __restrict__ S6, const __half* __restrict__ T6,
+    const uint32_t* __restrict__ C7, const __half* __restrict__ S7, const __half* __restrict__ T7,
+    int M, int x_div, int64_t stride_x, int64_t stride_y
+) {
+    __shared__ uint32_t s_words[4][4][68];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = blockIdx.y;
+    const int row0 = (blockIdx.x * 4 + wid) * 4;
+    if (blockIdx.x * 16 >= M) return;
+
+    const int eid = EIDS[slot];
+    const int slab = SLAB_OF[eid];
+    const int loc = LOC_OF[eid];
+    const float* xrow = X + static_cast<int64_t>(slot / x_div) * stride_x;
+    float* y_slot = Y + static_cast<int64_t>(slot) * stride_y;
+
+    switch (slab) {
+        case 0: run_slab_fullrow_n512<0>(C0, S0, T0, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+        case 1: run_slab_fullrow_n512<1>(C1, S1, T1, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+        case 2: run_slab_fullrow_n512<2>(C2, S2, T2, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+        case 3: run_slab_fullrow_n512<3>(C3, S3, T3, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+        case 4: run_slab_fullrow_n512<4>(C4, S4, T4, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+        case 5: run_slab_fullrow_n512<5>(C5, S5, T5, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+        case 6: run_slab_fullrow_n512<6>(C6, S6, T6, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+        default: run_slab_fullrow_n512<7>(C7, S7, T7, xrow, y_slot, s_words, loc, row0, M, wid, lane); break;
+    }
+}
+
 template <int SLAB, int ROWS_PER_WAVE>
 __device__ __forceinline__ void run_slab_rows(
     const uint32_t* __restrict__ codes,
@@ -3193,20 +3439,41 @@ torch::Tensor launch_moe_rtr_lds_gemv(
     int S = EIDS.numel();
     auto Y = torch::empty({S, M}, X.options().dtype(torch::kFloat32));
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    const auto* c0 = reinterpret_cast<const uint32_t*>(C0.data_ptr()); const auto* s0 = reinterpret_cast<const __half*>(S0.data_ptr()); const auto* t0 = reinterpret_cast<const __half*>(T0.data_ptr());
+    const auto* c1 = reinterpret_cast<const uint32_t*>(C1.data_ptr()); const auto* s1 = reinterpret_cast<const __half*>(S1.data_ptr()); const auto* t1 = reinterpret_cast<const __half*>(T1.data_ptr());
+    const auto* c2 = reinterpret_cast<const uint32_t*>(C2.data_ptr()); const auto* s2 = reinterpret_cast<const __half*>(S2.data_ptr()); const auto* t2 = reinterpret_cast<const __half*>(T2.data_ptr());
+    const auto* c3 = reinterpret_cast<const uint32_t*>(C3.data_ptr()); const auto* s3 = reinterpret_cast<const __half*>(S3.data_ptr()); const auto* t3 = reinterpret_cast<const __half*>(T3.data_ptr());
+    const auto* c4 = reinterpret_cast<const uint32_t*>(C4.data_ptr()); const auto* s4 = reinterpret_cast<const __half*>(S4.data_ptr()); const auto* t4 = reinterpret_cast<const __half*>(T4.data_ptr());
+    const auto* c5 = reinterpret_cast<const uint32_t*>(C5.data_ptr()); const auto* s5 = reinterpret_cast<const __half*>(S5.data_ptr()); const auto* t5 = reinterpret_cast<const __half*>(T5.data_ptr());
+    const auto* c6 = reinterpret_cast<const uint32_t*>(C6.data_ptr()); const auto* s6 = reinterpret_cast<const __half*>(S6.data_ptr()); const auto* t6 = reinterpret_cast<const __half*>(T6.data_ptr());
+    const auto* c7 = reinterpret_cast<const uint32_t*>(C7.data_ptr()); const auto* s7 = reinterpret_cast<const __half*>(S7.data_ptr()); const auto* t7 = reinterpret_cast<const __half*>(T7.data_ptr());
+
+    if (N == 2048) {
+        dim3 grid((M + 3) / 4, S);
+        moe_rtr_fullrow_n2048_kernel<<<grid, 128, 0, stream>>>(
+            X.data_ptr<float>(), EIDS.data_ptr<int32_t>(), SLAB_OF.data_ptr<int32_t>(), LOC_OF.data_ptr<int32_t>(),
+            Y.data_ptr<float>(),
+            c0, s0, t0, c1, s1, t1, c2, s2, t2, c3, s3, t3, c4, s4, t4, c5, s5, t5, c6, s6, t6, c7, s7, t7,
+            M, x_div, X.stride(0), Y.stride(0));
+        return Y;
+    }
+    if (N == 512) {
+        dim3 grid((M + 15) / 16, S);
+        moe_rtr_fullrow_n512_kernel<<<grid, 128, 0, stream>>>(
+            X.data_ptr<float>(), EIDS.data_ptr<int32_t>(), SLAB_OF.data_ptr<int32_t>(), LOC_OF.data_ptr<int32_t>(),
+            Y.data_ptr<float>(),
+            c0, s0, t0, c1, s1, t1, c2, s2, t2, c3, s3, t3, c4, s4, t4, c5, s5, t5, c6, s6, t6, c7, s7, t7,
+            M, x_div, X.stride(0), Y.stride(0));
+        return Y;
+    }
+
     constexpr int WARPS = 4;
     constexpr int RPW = 2;
     dim3 grid((M + WARPS * RPW - 1) / (WARPS * RPW), S);
     moe_rtr_lds_gemv_kernel<WARPS, RPW><<<grid, WARPS * 32, 0, stream>>>(
         X.data_ptr<float>(), EIDS.data_ptr<int32_t>(), SLAB_OF.data_ptr<int32_t>(), LOC_OF.data_ptr<int32_t>(),
         Y.data_ptr<float>(),
-        reinterpret_cast<const uint32_t*>(C0.data_ptr()), reinterpret_cast<const __half*>(S0.data_ptr()), reinterpret_cast<const __half*>(T0.data_ptr()),
-        reinterpret_cast<const uint32_t*>(C1.data_ptr()), reinterpret_cast<const __half*>(S1.data_ptr()), reinterpret_cast<const __half*>(T1.data_ptr()),
-        reinterpret_cast<const uint32_t*>(C2.data_ptr()), reinterpret_cast<const __half*>(S2.data_ptr()), reinterpret_cast<const __half*>(T2.data_ptr()),
-        reinterpret_cast<const uint32_t*>(C3.data_ptr()), reinterpret_cast<const __half*>(S3.data_ptr()), reinterpret_cast<const __half*>(T3.data_ptr()),
-        reinterpret_cast<const uint32_t*>(C4.data_ptr()), reinterpret_cast<const __half*>(S4.data_ptr()), reinterpret_cast<const __half*>(T4.data_ptr()),
-        reinterpret_cast<const uint32_t*>(C5.data_ptr()), reinterpret_cast<const __half*>(S5.data_ptr()), reinterpret_cast<const __half*>(T5.data_ptr()),
-        reinterpret_cast<const uint32_t*>(C6.data_ptr()), reinterpret_cast<const __half*>(S6.data_ptr()), reinterpret_cast<const __half*>(T6.data_ptr()),
-        reinterpret_cast<const uint32_t*>(C7.data_ptr()), reinterpret_cast<const __half*>(S7.data_ptr()), reinterpret_cast<const __half*>(T7.data_ptr()),
+        c0, s0, t0, c1, s1, t1, c2, s2, t2, c3, s3, t3, c4, s4, t4, c5, s5, t5, c6, s6, t6, c7, s7, t7,
         M, N, x_div, X.stride(0), Y.stride(0)
     );
     return Y;
