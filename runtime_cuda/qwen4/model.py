@@ -2590,10 +2590,11 @@ class Qwen4CUDAModel:
             return "bf16"
         q8_bytes = rows * (cfg.head_dim + 2 * (cfg.head_dim // 32)) + index_bytes
         q4_bytes = rows * (cfg.head_dim // 2 + 2 * (cfg.head_dim // 32)) + index_bytes
-        reserve = 3 * gib // 4
-        if q8_bytes + reserve <= available:
+        q8_reserve = (5 * gib) // 4 if max_seq >= 131072 else (3 * gib) // 4
+        q4_reserve = (3 * gib) // 4
+        if q8_bytes + q8_reserve <= available:
             mode = "q8_0"
-        elif q4_bytes + reserve <= available:
+        elif q4_bytes + q4_reserve <= available:
             mode = "q4_0"
         else:
             mode = "host_q8"
