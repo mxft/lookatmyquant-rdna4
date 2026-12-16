@@ -3119,6 +3119,290 @@ __global__ void lm8_gemm_scatter_tk_kernel(
 }
 
 // -----------------------------------------------------------------------------
+// 14c. Wave32 HIP Native 6-bit lm6 Full-Row GEMM (T=1..6) + Coalesced BF16 Dequant
+// -----------------------------------------------------------------------------
+template <int T_ACT, int RPB>
+__global__ void lm6_fullrow_tk_kernel(
+    const float* __restrict__ x_f32,     // [T_ACT, N] fp32 (post-RHT)
+    const uint32_t* __restrict__ codes,  // [M, N*3/16] uint32
+    const __half* __restrict__ scales,   // [M] fp16
+    const float* __restrict__ lut,       // [64] fp32
+    uint16_t* __restrict__ out_bf16,     // [T_ACT, M] bf16
+    int M, int N
+) {
+    __shared__ float s_lut[64];
+    __shared__ uint32_t s_w[RPB][384];
+    __shared__ float s_red[T_ACT][RPB][4];
+
+    const int tid = threadIdx.x; // 128 threads = 4 waves
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (tid < 64) s_lut[tid] = lut[tid];
+
+    const int row0 = blockIdx.x * RPB;
+    if (row0 >= M) return;
+
+    const int wpr = (N >> 4) * 3;
+    float acc[T_ACT][RPB];
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t)
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r)
+            acc[t][r] = 0.0f;
+
+    for (int chunk = 0; chunk < N; chunk += 2048) {
+        const int w_off = (chunk >> 4) * 3;
+        if constexpr (RPB == 2) {
+            const int r = wid >> 1;
+            const int lane2 = tid & 63;
+            const int row = row0 + r;
+            if (row < M) {
+                const uint32_t* rb = codes + static_cast<int64_t>(row) * wpr + w_off;
+                int4 w4 = load_nt_i4(rb + lane2 * 4);
+                s_w[r][lane2 * 4 + 0] = static_cast<uint32_t>(w4.x);
+                s_w[r][lane2 * 4 + 1] = static_cast<uint32_t>(w4.y);
+                s_w[r][lane2 * 4 + 2] = static_cast<uint32_t>(w4.z);
+                s_w[r][lane2 * 4 + 3] = static_cast<uint32_t>(w4.w);
+                if (lane2 < 32) {
+                    int4 w4b = load_nt_i4(rb + (lane2 + 64) * 4);
+                    s_w[r][(lane2 + 64) * 4 + 0] = static_cast<uint32_t>(w4b.x);
+                    s_w[r][(lane2 + 64) * 4 + 1] = static_cast<uint32_t>(w4b.y);
+                    s_w[r][(lane2 + 64) * 4 + 2] = static_cast<uint32_t>(w4b.z);
+                    s_w[r][(lane2 + 64) * 4 + 3] = static_cast<uint32_t>(w4b.w);
+                }
+            }
+        } else {
+            if (tid < 96) {
+                const uint32_t* rb = codes + static_cast<int64_t>(row0) * wpr + w_off;
+                int4 w4 = load_nt_i4(rb + tid * 4);
+                s_w[0][tid * 4 + 0] = static_cast<uint32_t>(w4.x);
+                s_w[0][tid * 4 + 1] = static_cast<uint32_t>(w4.y);
+                s_w[0][tid * 4 + 2] = static_cast<uint32_t>(w4.z);
+                s_w[0][tid * 4 + 3] = static_cast<uint32_t>(w4.w);
+            }
+        }
+        __syncthreads();
+
+        const int col = chunk + tid * 16;
+        if constexpr (T_ACT == 1) {
+            const float* xt = x_f32 + col;
+            float4 x0 = *reinterpret_cast<const float4*>(xt + 0);
+            float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+            float4 x2 = *reinterpret_cast<const float4*>(xt + 8);
+            float4 x3 = *reinterpret_cast<const float4*>(xt + 12);
+            #pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                uint32_t u0 = s_w[r][tid * 3 + 0];
+                uint32_t u1 = s_w[r][tid * 3 + 1];
+                uint32_t u2 = s_w[r][tid * 3 + 2];
+                float a0 = fmaf(s_lut[(u0 >> 24) & 63u], x1.x, s_lut[u0 & 63u] * x0.x);
+                float a1 = fmaf(s_lut[((u0 >> 30) | (u1 << 2)) & 63u], x1.y, s_lut[(u0 >> 6) & 63u] * x0.y);
+                float a2 = fmaf(s_lut[(u1 >> 4) & 63u],  x1.z, s_lut[(u0 >> 12) & 63u] * x0.z);
+                float a3 = fmaf(s_lut[(u1 >> 10) & 63u], x1.w, s_lut[(u0 >> 18) & 63u] * x0.w);
+                a0 = fmaf(s_lut[(u1 >> 16) & 63u], x2.x, a0);
+                a1 = fmaf(s_lut[(u1 >> 22) & 63u], x2.y, a1);
+                a2 = fmaf(s_lut[((u1 >> 28) | (u2 << 4)) & 63u], x2.z, a2);
+                a3 = fmaf(s_lut[(u2 >> 2) & 63u],  x2.w, a3);
+                a0 = fmaf(s_lut[(u2 >> 8) & 63u],  x3.x, a0);
+                a1 = fmaf(s_lut[(u2 >> 14) & 63u], x3.y, a1);
+                a2 = fmaf(s_lut[(u2 >> 20) & 63u], x3.z, a2);
+                a3 = fmaf(s_lut[(u2 >> 26) & 63u], x3.w, a3);
+                acc[0][r] += (a0 + a1) + (a2 + a3);
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                uint32_t u0 = s_w[r][tid * 3 + 0];
+                uint32_t u1 = s_w[r][tid * 3 + 1];
+                uint32_t u2 = s_w[r][tid * 3 + 2];
+                float w00 = s_lut[u0 & 63u],                       w01 = s_lut[(u0 >> 6) & 63u];
+                float w02 = s_lut[(u0 >> 12) & 63u],               w03 = s_lut[(u0 >> 18) & 63u];
+                float w04 = s_lut[(u0 >> 24) & 63u],               w05 = s_lut[((u0 >> 30) | (u1 << 2)) & 63u];
+                float w06 = s_lut[(u1 >> 4) & 63u],                w07 = s_lut[(u1 >> 10) & 63u];
+                float w08 = s_lut[(u1 >> 16) & 63u],               w09 = s_lut[(u1 >> 22) & 63u];
+                float w10 = s_lut[((u1 >> 28) | (u2 << 4)) & 63u], w11 = s_lut[(u2 >> 2) & 63u];
+                float w12 = s_lut[(u2 >> 8) & 63u],                w13 = s_lut[(u2 >> 14) & 63u];
+                float w14 = s_lut[(u2 >> 20) & 63u],               w15 = s_lut[(u2 >> 26) & 63u];
+                #pragma unroll
+                for (int t = 0; t < T_ACT; ++t) {
+                    const float* xt = x_f32 + static_cast<int64_t>(t) * N + col;
+                    float4 x0 = *reinterpret_cast<const float4*>(xt + 0);
+                    float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+                    float4 x2 = *reinterpret_cast<const float4*>(xt + 8);
+                    float4 x3 = *reinterpret_cast<const float4*>(xt + 12);
+                    float a0 = fmaf(w04, x1.x, w00 * x0.x);
+                    float a1 = fmaf(w05, x1.y, w01 * x0.y);
+                    float a2 = fmaf(w06, x1.z, w02 * x0.z);
+                    float a3 = fmaf(w07, x1.w, w03 * x0.w);
+                    a0 = fmaf(w08, x2.x, a0); a1 = fmaf(w09, x2.y, a1); a2 = fmaf(w10, x2.z, a2); a3 = fmaf(w11, x2.w, a3);
+                    a0 = fmaf(w12, x3.x, a0); a1 = fmaf(w13, x3.y, a1); a2 = fmaf(w14, x3.z, a2); a3 = fmaf(w15, x3.w, a3);
+                    acc[t][r] += (a0 + a1) + (a2 + a3);
+                }
+            }
+        }
+        if (chunk + 2048 < N) __syncthreads();
+    }
+
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            float s = wave32_sum(acc[t][r]);
+            if (lane == 0) s_red[t][r][wid] = s;
+        }
+    }
+    __syncthreads();
+    if (tid < T_ACT * RPB) {
+        int t = tid / RPB;
+        int r = tid - t * RPB;
+        int row = row0 + r;
+        if (row < M) {
+            float tot = (s_red[t][r][0] + s_red[t][r][1]) + (s_red[t][r][2] + s_red[t][r][3]);
+            out_bf16[static_cast<int64_t>(t) * M + row] = f32_to_bf16(tot * __half2float(scales[row]));
+        }
+    }
+}
+
+__global__ void dequant_lm6_to_bf16_kernel(
+    const uint32_t* __restrict__ codes,
+    const __half* __restrict__ scales,
+    const float* __restrict__ lut,
+    uint16_t* __restrict__ w_bf16,
+    int M, int N
+) {
+    __shared__ float s_lut[64];
+    __shared__ uint32_t s_w[384];
+    const int tid = threadIdx.x; // 128 threads = 2048 cols
+    if (tid < 64) s_lut[tid] = lut[tid];
+    const int row = blockIdx.x;
+    const int cblk = blockIdx.y;
+    const int wpr = (N >> 4) * 3;
+    const uint32_t* rb = codes + static_cast<int64_t>(row) * wpr + cblk * 384;
+    if (tid < 96) {
+        int4 w4 = load_nt_i4(rb + tid * 4);
+        s_w[tid * 4 + 0] = static_cast<uint32_t>(w4.x);
+        s_w[tid * 4 + 1] = static_cast<uint32_t>(w4.y);
+        s_w[tid * 4 + 2] = static_cast<uint32_t>(w4.z);
+        s_w[tid * 4 + 3] = static_cast<uint32_t>(w4.w);
+    }
+    __syncthreads();
+
+    const float sc = __half2float(scales[row]);
+    const uint32_t u0 = s_w[tid * 3 + 0];
+    const uint32_t u1 = s_w[tid * 3 + 1];
+    const uint32_t u2 = s_w[tid * 3 + 2];
+    uint16_t b[16];
+    b[0]  = f32_to_bf16(s_lut[u0 & 63u] * sc);
+    b[1]  = f32_to_bf16(s_lut[(u0 >> 6) & 63u] * sc);
+    b[2]  = f32_to_bf16(s_lut[(u0 >> 12) & 63u] * sc);
+    b[3]  = f32_to_bf16(s_lut[(u0 >> 18) & 63u] * sc);
+    b[4]  = f32_to_bf16(s_lut[(u0 >> 24) & 63u] * sc);
+    b[5]  = f32_to_bf16(s_lut[((u0 >> 30) | (u1 << 2)) & 63u] * sc);
+    b[6]  = f32_to_bf16(s_lut[(u1 >> 4) & 63u] * sc);
+    b[7]  = f32_to_bf16(s_lut[(u1 >> 10) & 63u] * sc);
+    b[8]  = f32_to_bf16(s_lut[(u1 >> 16) & 63u] * sc);
+    b[9]  = f32_to_bf16(s_lut[(u1 >> 22) & 63u] * sc);
+    b[10] = f32_to_bf16(s_lut[((u1 >> 28) | (u2 << 4)) & 63u] * sc);
+    b[11] = f32_to_bf16(s_lut[(u2 >> 2) & 63u] * sc);
+    b[12] = f32_to_bf16(s_lut[(u2 >> 8) & 63u] * sc);
+    b[13] = f32_to_bf16(s_lut[(u2 >> 14) & 63u] * sc);
+    b[14] = f32_to_bf16(s_lut[(u2 >> 20) & 63u] * sc);
+    b[15] = f32_to_bf16(s_lut[(u2 >> 26) & 63u] * sc);
+    uint16_t* dst = w_bf16 + static_cast<int64_t>(row) * N + cblk * 2048 + tid * 16;
+    *reinterpret_cast<uint4*>(dst + 0) = make_uint4(
+        static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 16),
+        static_cast<uint32_t>(b[2]) | (static_cast<uint32_t>(b[3]) << 16),
+        static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 16),
+        static_cast<uint32_t>(b[6]) | (static_cast<uint32_t>(b[7]) << 16));
+    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
+        static_cast<uint32_t>(b[8])  | (static_cast<uint32_t>(b[9])  << 16),
+        static_cast<uint32_t>(b[10]) | (static_cast<uint32_t>(b[11]) << 16),
+        static_cast<uint32_t>(b[12]) | (static_cast<uint32_t>(b[13]) << 16),
+        static_cast<uint32_t>(b[14]) | (static_cast<uint32_t>(b[15]) << 16));
+}
+
+// -----------------------------------------------------------------------------
+// 14d. Single-Pass Wave32 HIP BF16 -> FP32 FWHT (eliminates x.float() copy!)
+// -----------------------------------------------------------------------------
+template <int K>
+__global__ void rht_in_bf16_kernel(
+    const uint16_t* __restrict__ X_bf16, // [rows, 256*K] bf16
+    const float* __restrict__ S,         // [256*K] fp32
+    float* __restrict__ Y,               // [rows, 256*K] fp32
+    float inv_sqrt_n
+) {
+    constexpr int N = 256 * K;
+    constexpr int M = 32 * K;
+    __shared__ float sm[N];
+
+    const int64_t r = blockIdx.x;
+    const uint16_t* xrow = X_bf16 + r * N;
+    float* yrow = Y + r * N;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int base = tid * K;
+
+    float reg[K];
+    #pragma unroll
+    for (int j = 0; j < K; ++j) {
+        reg[j] = bf16_to_f32(xrow[base + j]) * S[base + j];
+    }
+
+    #pragma unroll
+    for (int st = 1; st < K; st <<= 1) {
+        #pragma unroll
+        for (int j = 0; j < K; j += 2 * st) {
+            #pragma unroll
+            for (int t = 0; t < st; ++t) {
+                float a = reg[j + t];
+                float b = reg[j + t + st];
+                reg[j + t] = a + b;
+                reg[j + t + st] = a - b;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int lx = 1; lx < 32; lx <<= 1) {
+        bool hi = (lane & lx) != 0;
+        #pragma unroll
+        for (int j = 0; j < K; ++j) {
+            float p = __shfl_xor_sync(0xffffffffull, reg[j], lx);
+            reg[j] = hi ? (p - reg[j]) : (reg[j] + p);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < K; ++j) {
+        sm[base + j] = reg[j];
+    }
+    __syncthreads();
+
+    for (int col = tid; col < M; col += 256) {
+        float v0 = sm[0 * M + col], v1 = sm[1 * M + col];
+        float v2 = sm[2 * M + col], v3 = sm[3 * M + col];
+        float v4 = sm[4 * M + col], v5 = sm[5 * M + col];
+        float v6 = sm[6 * M + col], v7 = sm[7 * M + col];
+
+        float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+        float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
+
+        float b0 = a0 + a2, b2 = a0 - a2, b1 = a1 + a3, b3 = a1 - a3;
+        float b4 = a4 + a6, b6 = a4 - a6, b5 = a5 + a7, b7 = a5 - a7;
+
+        yrow[0 * M + col] = (b0 + b4) * inv_sqrt_n;
+        yrow[1 * M + col] = (b1 + b5) * inv_sqrt_n;
+        yrow[2 * M + col] = (b2 + b6) * inv_sqrt_n;
+        yrow[3 * M + col] = (b3 + b7) * inv_sqrt_n;
+        yrow[4 * M + col] = (b0 - b4) * inv_sqrt_n;
+        yrow[5 * M + col] = (b1 - b5) * inv_sqrt_n;
+        yrow[6 * M + col] = (b2 - b6) * inv_sqrt_n;
+        yrow[7 * M + col] = (b3 - b7) * inv_sqrt_n;
+    }
+}
+
+// -----------------------------------------------------------------------------
 // 15. Wave32 HIP Batch Trellis Dequant (all 8 canonical slabs -> BF16 [B_exp, M, N])
 //     Sized to fit in RDNA 4's 64 MB Infinity Cache (8 experts gu = 32 MiB) so
 //     subsequent rocBLAS WMMA bmm reads W_bf16 straight from L3 without DRAM spill!
@@ -3501,6 +3785,52 @@ __global__ void dequant_int8_to_fp8_kernel(
              | (static_cast<uint32_t>(s_lut[u >> 24]) << 24);
     };
     *reinterpret_cast<uint4*>(w_fp8 + (idx << 4)) = make_uint4(map4(wv.x), map4(wv.y), map4(wv.z), map4(wv.w));
+}
+
+__global__ void dequant_lm6_to_fp8_kernel(
+    const uint32_t* __restrict__ codes,
+    const float* __restrict__ lut,
+    uint8_t* __restrict__ w_fp8,
+    int M, int N
+) {
+    __shared__ uint8_t s_lut[64];
+    __shared__ uint32_t s_w[384];
+    const int tid = threadIdx.x;
+    if (tid < 64) s_lut[tid] = f32_to_fp8_e4m3(lut[tid]);
+    const int row = blockIdx.x;
+    const int cblk = blockIdx.y;
+    const int wpr = (N >> 4) * 3;
+    const uint32_t* rb = codes + static_cast<int64_t>(row) * wpr + cblk * 384;
+    if (tid < 96) {
+        int4 w4 = load_nt_i4(rb + tid * 4);
+        s_w[tid * 4 + 0] = static_cast<uint32_t>(w4.x);
+        s_w[tid * 4 + 1] = static_cast<uint32_t>(w4.y);
+        s_w[tid * 4 + 2] = static_cast<uint32_t>(w4.z);
+        s_w[tid * 4 + 3] = static_cast<uint32_t>(w4.w);
+    }
+    __syncthreads();
+
+    const uint32_t u0 = s_w[tid * 3 + 0];
+    const uint32_t u1 = s_w[tid * 3 + 1];
+    const uint32_t u2 = s_w[tid * 3 + 2];
+    uint4 out;
+    out.x = static_cast<uint32_t>(s_lut[u0 & 63u])
+          | (static_cast<uint32_t>(s_lut[(u0 >> 6) & 63u]) << 8)
+          | (static_cast<uint32_t>(s_lut[(u0 >> 12) & 63u]) << 16)
+          | (static_cast<uint32_t>(s_lut[(u0 >> 18) & 63u]) << 24);
+    out.y = static_cast<uint32_t>(s_lut[(u0 >> 24) & 63u])
+          | (static_cast<uint32_t>(s_lut[((u0 >> 30) | (u1 << 2)) & 63u]) << 8)
+          | (static_cast<uint32_t>(s_lut[(u1 >> 4) & 63u]) << 16)
+          | (static_cast<uint32_t>(s_lut[(u1 >> 10) & 63u]) << 24);
+    out.z = static_cast<uint32_t>(s_lut[(u1 >> 16) & 63u])
+          | (static_cast<uint32_t>(s_lut[(u1 >> 22) & 63u]) << 8)
+          | (static_cast<uint32_t>(s_lut[((u1 >> 28) | (u2 << 4)) & 63u]) << 16)
+          | (static_cast<uint32_t>(s_lut[(u2 >> 2) & 63u]) << 24);
+    out.w = static_cast<uint32_t>(s_lut[(u2 >> 8) & 63u])
+          | (static_cast<uint32_t>(s_lut[(u2 >> 14) & 63u]) << 8)
+          | (static_cast<uint32_t>(s_lut[(u2 >> 20) & 63u]) << 16)
+          | (static_cast<uint32_t>(s_lut[(u2 >> 26) & 63u]) << 24);
+    *reinterpret_cast<uint4*>(w_fp8 + static_cast<int64_t>(row) * N + cblk * 2048 + tid * 16) = out;
 }
 
 template <int SLAB>
@@ -4837,6 +5167,82 @@ void launch_lm_bucket_scatter(
     }
 }
 
+torch::Tensor launch_rht_in_bf16(torch::Tensor x_bf16, torch::Tensor signs_f32) {
+    int rows = x_bf16.size(0);
+    int n = x_bf16.size(1);
+    auto y = torch::empty({rows, n}, x_bf16.options().dtype(torch::kFloat32));
+    hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    const auto* xp = reinterpret_cast<const uint16_t*>(x_bf16.data_ptr());
+    const float* sp = signs_f32.data_ptr<float>();
+    float* yp = y.data_ptr<float>();
+    float inv_sqrt_n = 1.0f / std::sqrt(static_cast<float>(n));
+    if (n == 512) rht_in_bf16_kernel<2><<<rows, 256, 0, stream>>>(xp, sp, yp, inv_sqrt_n);
+    else if (n == 1024) rht_in_bf16_kernel<4><<<rows, 256, 0, stream>>>(xp, sp, yp, inv_sqrt_n);
+    else if (n == 2048) rht_in_bf16_kernel<8><<<rows, 256, 0, stream>>>(xp, sp, yp, inv_sqrt_n);
+    else if (n == 4096) rht_in_bf16_kernel<16><<<rows, 256, 0, stream>>>(xp, sp, yp, inv_sqrt_n);
+    else TORCH_CHECK(false, "rht_in_bf16 unsupported n=", n);
+    return y;
+}
+
+torch::Tensor launch_lm6_fullrow_tk(
+    torch::Tensor x_f32, torch::Tensor codes, torch::Tensor scales, torch::Tensor lut_f32
+) {
+    int T = x_f32.size(0);
+    int N = x_f32.size(1);
+    int M = scales.size(0);
+    auto out = torch::empty({T, M}, x_f32.options().dtype(torch::kBFloat16));
+    hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    const float* xp = x_f32.data_ptr<float>();
+    const auto* cp = reinterpret_cast<const uint32_t*>(codes.data_ptr());
+    const auto* sp = reinterpret_cast<const __half*>(scales.data_ptr());
+    const float* lp = lut_f32.data_ptr<float>();
+    auto* op = reinterpret_cast<uint16_t*>(out.data_ptr());
+    if ((N == 2048 && M >= 8192) || (T >= 2 && N >= 4096)) {
+        int grid = (M + 1) / 2;
+        if (T == 1) lm6_fullrow_tk_kernel<1, 2><<<grid, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 2) lm6_fullrow_tk_kernel<2, 2><<<grid, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 3) lm6_fullrow_tk_kernel<3, 2><<<grid, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 4) lm6_fullrow_tk_kernel<4, 2><<<grid, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 5) lm6_fullrow_tk_kernel<5, 2><<<grid, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 6) lm6_fullrow_tk_kernel<6, 2><<<grid, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+    } else {
+        if (T == 1) lm6_fullrow_tk_kernel<1, 1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 2) lm6_fullrow_tk_kernel<2, 1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 3) lm6_fullrow_tk_kernel<3, 1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 4) lm6_fullrow_tk_kernel<4, 1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 5) lm6_fullrow_tk_kernel<5, 1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+        else if (T == 6) lm6_fullrow_tk_kernel<6, 1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, op, M, N);
+    }
+    return out;
+}
+
+void launch_dequant_lm6_to_bf16(torch::Tensor codes, torch::Tensor scales, torch::Tensor lut_f32, torch::Tensor w_bf16) {
+    int M = w_bf16.size(0);
+    int N = w_bf16.size(1);
+    hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid(M, N / 2048);
+    dequant_lm6_to_bf16_kernel<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint32_t*>(codes.data_ptr()),
+        reinterpret_cast<const __half*>(scales.data_ptr()),
+        lut_f32.data_ptr<float>(),
+        reinterpret_cast<uint16_t*>(w_bf16.data_ptr()), M, N);
+}
+
+void launch_dequant_lm6_to_fp8(torch::Tensor codes, torch::Tensor lut_f32, torch::Tensor w_fp8) {
+#if defined(LAMQ_HIP_GFX12)
+    int M = w_fp8.size(0);
+    int N = w_fp8.size(1);
+    hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid(M, N / 2048);
+    dequant_lm6_to_fp8_kernel<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint32_t*>(codes.data_ptr()),
+        lut_f32.data_ptr<float>(),
+        reinterpret_cast<uint8_t*>(w_fp8.data_ptr()), M, N);
+#else
+    TORCH_CHECK(false, "FP8 prefill requires gfx12");
+#endif
+}
+
 void launch_dequant_trellis_batch(
     torch::Tensor EIDS, torch::Tensor SLAB_OF, torch::Tensor LOC_OF, torch::Tensor W_out,
     torch::Tensor C0, torch::Tensor S0, torch::Tensor T0,
@@ -5420,6 +5826,11 @@ torch::Tensor launch_qsa_score_groups_t1(
 void launch_lm_bucket_scatter(
     torch::Tensor x_f32, torch::Tensor codes, torch::Tensor scales,
     torch::Tensor lut_f32, torch::Tensor rows_i32, torch::Tensor out_f32, int bits);
+torch::Tensor launch_rht_in_bf16(torch::Tensor x_bf16, torch::Tensor signs_f32);
+torch::Tensor launch_lm6_fullrow_tk(
+    torch::Tensor x_f32, torch::Tensor codes, torch::Tensor scales, torch::Tensor lut_f32);
+void launch_dequant_lm6_to_bf16(torch::Tensor codes, torch::Tensor scales, torch::Tensor lut_f32, torch::Tensor w_bf16);
+void launch_dequant_lm6_to_fp8(torch::Tensor codes, torch::Tensor lut_f32, torch::Tensor w_fp8);
 void launch_dequant_trellis_batch(
     torch::Tensor EIDS, torch::Tensor SLAB_OF, torch::Tensor LOC_OF, torch::Tensor W_out,
     torch::Tensor C0, torch::Tensor S0, torch::Tensor T0,
@@ -5493,6 +5904,10 @@ std::vector<torch::Tensor> plan_moe_chunks_cpp(torch::Tensor counts_gpu, int b_e
                 "launch_qsa_sparse_attn",
                 "launch_qsa_score_groups_t1",
                 "launch_lm_bucket_scatter",
+                "launch_rht_in_bf16",
+                "launch_lm6_fullrow_tk",
+                "launch_dequant_lm6_to_bf16",
+                "launch_dequant_lm6_to_fp8",
                 "launch_dequant_trellis_batch",
                 "launch_moe_swiglu_fwht512_bf16",
                 "launch_dequant_int8_to_bf16",

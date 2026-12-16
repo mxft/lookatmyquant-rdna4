@@ -96,6 +96,11 @@ def _get_cg_capture_stream(device: torch.device) -> torch.cuda.Stream:
 def _fast_rht_in(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     """Warp-shuffle CUDA FWHT on GPU; bit-exact PyTorch fallback on CPU (supports `[T, n]` and `[S, T, n]`)."""
     if x.is_cuda:
+        n = int(x.shape[-1])
+        if x.dtype == torch.bfloat16 and signs.ndim == 1 and signs.dtype == torch.float32 and n in (512, 1024, 2048, 4096):
+            hip_mod = get_hip_qwen4()
+            if hip_mod is not None:
+                return hip_mod.launch_rht_in_bf16(x.reshape(-1, n).contiguous(), signs).reshape(x.shape)
         from ..inkling.rht import rht as _cuda_rht
         return _cuda_rht(x, signs, False)
     if x.ndim == 3 and signs.ndim == 2 and signs.shape[0] == x.shape[0]:
@@ -329,8 +334,27 @@ class PackedQwen4Linear:
         self.lora_B = lora_B.to(device=device, dtype=torch.float32).contiguous() if lora_B is not None else None
         self.row_scale = row_scale.to(device=device, dtype=torch.float32).contiguous() if row_scale is not None else None
 
+        self._hip_lm6 = False
+        self._lm6_lut_f32 = None
+        if (
+            fmt == "lm6"
+            and device.type == "cuda"
+            and self.s_out is None
+            and self.row_scale is None
+            and self.lora_A is None
+            and self.scales is not None
+            and self.scales.dtype == torch.float16
+            and self.lut is not None
+            and self.n >= 2048
+            and (self.n % 2048) == 0
+            and os.environ.get("LAMQ_DISABLE_NATIVE_LM6") != "1"
+            and get_hip_qwen4() is not None
+        ):
+            self._hip_lm6 = True
+            self._lm6_lut_f32 = self.lut.to(device=device, dtype=torch.float32).contiguous()
+
         self._stage = None
-        if _can_use_dense_stage(fmt, self.n, device):
+        if not self._hip_lm6 and _can_use_dense_stage(fmt, self.n, device):
             from ..inkling.gemv import DenseStageGEMV
             self._stage = DenseStageGEMV([(fmt, self.m, self.codes, self.scales, self.lut)], self.n, [0])
 
@@ -343,6 +367,46 @@ class PackedQwen4Linear:
         return y
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if self._hip_lm6 and x.is_cuda and x.dtype == torch.bfloat16:
+            hip_mod = get_hip_qwen4()
+            if hip_mod is not None:
+                orig = x.shape[:-1]
+                x2 = x.reshape(-1, self.n)
+                T = int(x2.shape[0])
+                xr = _fast_rht_in(x2, self.s_in) if self.s_in is not None else x2.float()
+                if 1 <= T <= 6:
+                    return hip_mod.launch_lm6_fullrow_tk(
+                        xr.contiguous(), self.codes, self.scales, self._lm6_lut_f32,
+                    ).reshape(*orig, self.m)
+                from . import triton_kernels as _tk
+                need = self.m * self.n
+                key = (x.device.index or 0,)
+                if (
+                    T >= 256 and (T % 16) == 0 and (self.m % 16) == 0 and need >= (2048 * 2048)
+                    and hasattr(hip_mod, "has_gfx12_fp8") and hip_mod.has_gfx12_fp8()
+                    and os.environ.get("LAMQ_DISABLE_FP8_PREFILL") != "1"
+                    and os.environ.get("LAMQ_EXACT_DENSE") != "1"
+                ):
+                    f8_buf = _tk._FP8_DEQUANT_SCRATCH.get(key)
+                    if f8_buf is None or f8_buf.numel() < need:
+                        f8_buf = torch.empty(need, dtype=torch.float8_e4m3fn, device=x.device)
+                        _tk._FP8_DEQUANT_SCRATCH[key] = f8_buf
+                    w_fp8 = f8_buf[:need].view(self.m, self.n)
+                    hip_mod.launch_dequant_lm6_to_fp8(self.codes, self._lm6_lut_f32, w_fp8)
+                    x_fp8, x_sc = hip_mod.launch_quant_f32_to_fp8_rowwise(xr.contiguous())
+                    return torch._scaled_mm(
+                        x_fp8, w_fp8.T,
+                        scale_a=x_sc.unsqueeze(1),
+                        scale_b=self.scales.to(torch.float32).view(1, self.m),
+                        out_dtype=torch.bfloat16,
+                    ).reshape(*orig, self.m)
+                buf = _tk._INT8_DEQUANT_SCRATCH.get(key)
+                if buf is None or buf.numel() < need:
+                    buf = torch.empty(need, dtype=torch.bfloat16, device=x.device)
+                    _tk._INT8_DEQUANT_SCRATCH[key] = buf
+                w_bf = buf[:need].view(self.m, self.n)
+                hip_mod.launch_dequant_lm6_to_bf16(self.codes, self.scales, self._lm6_lut_f32, w_bf)
+                return F.linear(xr.to(x.dtype), w_bf).reshape(*orig, self.m)
         y = _packed_matvec_or_matmul(
             x, self.fmt, self.codes, self.scales, self.lut, self.m, self.n,
             s_in=self.s_in, s_out=self.s_out,
@@ -1798,7 +1862,11 @@ class Qwen4DecoderLayer:
             self._gdn_qkvz_i8 = self._gdn_qkvz_sc = None
             self._gdn_qkv_m = lin_qkv.m
             self._gdn_out_i8 = self._gdn_out_sc = None
-            if (
+            if not native_mtp and lin_qkv._hip_lm6 and lin_z._hip_lm6:
+                self.in_proj_qkv = lin_qkv
+                self.in_proj_z = lin_z
+                self.qkvz_fused = None
+            elif (
                 not native_mtp and device.type == "cuda"
                 and os.environ.get("LAMQ_EXACT_DENSE") != "1"
                 and lin_qkv.fmt in _REPACK_I8_FMTS and lin_z.fmt in _REPACK_I8_FMTS
@@ -1810,7 +1878,9 @@ class Qwen4DecoderLayer:
                 self.in_proj_qkv = lin_qkv
                 self.in_proj_z = lin_z
                 self.qkvz_fused = FusedPackedStage([self.in_proj_qkv, self.in_proj_z], device)
-            if (
+            if not native_mtp and lin_out._hip_lm6:
+                self.out_proj = lin_out
+            elif (
                 not native_mtp and device.type == "cuda"
                 and os.environ.get("LAMQ_EXACT_DENSE") != "1"
                 and lin_out.fmt in _REPACK_I8_FMTS and lin_out.lora_A is None
@@ -1846,7 +1916,9 @@ class Qwen4DecoderLayer:
             self.idx_k_norm = steering[f"{pref}.self_attn.indexer.k_layernorm.weight"].to(device=device, dtype=torch.bfloat16).contiguous()
             self._attn_q_i8 = self._attn_q_sc = None
             self._attn_o_i8 = self._attn_o_sc = None
-            if (
+            if not native_mtp and lin_q._hip_lm6:
+                self.q_proj = lin_q
+            elif (
                 not native_mtp and device.type == "cuda"
                 and os.environ.get("LAMQ_EXACT_DENSE") != "1"
                 and lin_q.fmt in (*_REPACK_I8_FMTS, "rtr4") and lin_q.lora_A is None
@@ -1855,7 +1927,9 @@ class Qwen4DecoderLayer:
                 self.q_proj = None
             else:
                 self.q_proj = lin_q
-            if (
+            if not native_mtp and lin_o._hip_lm6:
+                self.o_proj = lin_o
+            elif (
                 not native_mtp and device.type == "cuda"
                 and os.environ.get("LAMQ_EXACT_DENSE") != "1"
                 and lin_o.fmt in (*_REPACK_I8_FMTS, "rtr4") and lin_o.lora_A is None
@@ -1960,8 +2034,11 @@ class Qwen4DecoderLayer:
             qkvz = int8_row_gemv(x, self._gdn_qkvz_i8, self._gdn_qkvz_sc)
             mixed_qkv = qkvz[..., : self._gdn_qkv_m]
             z_raw = qkvz[..., self._gdn_qkv_m :]
-        else:
+        elif self.qkvz_fused is not None:
             mixed_qkv, z_raw = self.qkvz_fused(x)
+        else:
+            mixed_qkv = self.in_proj_qkv(x)
+            z_raw = self.in_proj_z(x)
         ab_p = F.linear(x.float(), self.in_proj_ab).to(x.dtype)
         a_p = ab_p[..., : self._gdn_a_m]
         b_p = ab_p[..., self._gdn_a_m :]
@@ -3372,8 +3449,11 @@ def stream_qwen4_cuda(
     if model.device.type == "cuda":
         torch.cuda.synchronize(model.device)
         if len(prompt_ids) - reused >= 1024:
+            from . import triton_kernels as _tk
             PackedQwen4MoE._slot_scratch.clear()
             PackedQwen4MoE._w_fp8_scratch.clear()
+            _tk._FP8_DEQUANT_SCRATCH.clear()
+            _tk._INT8_DEQUANT_SCRATCH.clear()
             torch.cuda.empty_cache()
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
@@ -3567,8 +3647,11 @@ def stream_qwen4_cuda(
         elif d_kv is not None and hasattr(d_kv, "_cg_map"):
             d_kv._cg_map.clear()
         if len(prompt_ids) >= 1024:
+            from . import triton_kernels as _tk
             PackedQwen4MoE._slot_scratch.clear()
             PackedQwen4MoE._w_fp8_scratch.clear()
+            _tk._FP8_DEQUANT_SCRATCH.clear()
+            _tk._INT8_DEQUANT_SCRATCH.clear()
         cache = d_kv = logits = h_cur = pen_vec = None
         if model.device.type == "cuda":
             torch.cuda.empty_cache()
