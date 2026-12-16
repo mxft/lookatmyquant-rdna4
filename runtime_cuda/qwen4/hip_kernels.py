@@ -72,11 +72,17 @@ def get_hip_qwen4():
                 _MOD = mod
                 return _MOD
 
+        # Stage sources under build_dir so PyTorch ROCm hipify never creates a runtime_hip/ mirror in the repo.
+        stage_dir = build_dir / "src"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        for name in _HIP_SOURCES:
+            (stage_dir / name).write_bytes((_HIP_DIR / name).read_bytes())
+
         _MOD = load(
             name=ext_name,
-            sources=[str(_HIP_DIR / "qwen4_hip_ext.hip")],
+            sources=[str(stage_dir / "qwen4_hip_ext.hip")],
             build_directory=str(build_dir),
-            extra_include_paths=[str(_HIP_DIR)],
+            extra_include_paths=[str(stage_dir)],
             extra_cuda_cflags=cflags,
             extra_ldflags=ldflags,
             is_python_module=True,

@@ -119,10 +119,10 @@ static std::unordered_map<LtKey, hipblasLtMatmulAlgo_t, LtKeyHash> g_lt_algo_cac
 static void ensure_lt_init() {
     if (!g_lt_handle) {
         hipblasLtCreate(&g_lt_handle);
-        hipMalloc(&g_lt_ws, LT_WS_BYTES);
-        hipMalloc(&g_lt_one, sizeof(float));
+        (void)hipMalloc(&g_lt_ws, LT_WS_BYTES);
+        (void)hipMalloc(&g_lt_one, sizeof(float));
         float one = 1.0f;
-        hipMemcpy(g_lt_one, &one, sizeof(float), hipMemcpyHostToDevice);
+        (void)hipMemcpy(g_lt_one, &one, sizeof(float), hipMemcpyHostToDevice);
     }
 }
 #endif

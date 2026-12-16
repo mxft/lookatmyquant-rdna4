@@ -1201,6 +1201,7 @@ __global__ void dequant_lm6_to_fp8_kernel(
 
 } // namespace
 
+template <int T_ACT>
 static void dispatch_int8_gemm_tk(
     const uint16_t* xp, const int8_t* wp, const __half* sp, uint16_t* yp,
     int M, int N, int silu_m, float inv_c, hipStream_t stream
