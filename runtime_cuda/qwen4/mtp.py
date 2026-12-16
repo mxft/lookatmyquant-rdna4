@@ -102,6 +102,10 @@ class Qwen4NativeMTPCUDA:
         self.layer = Qwen4DecoderLayer(
             0, packed, meta, steering, luts, self.config, self.device, native_mtp=True,
         )
+        del packed
+        if self.device.type == "cuda":
+            from .model import _drop_file_page_cache
+            _drop_file_page_cache(self.packed_dir / "layer_00_packed.safetensors")
         self.final_mixer = Qwen4GatedResidual(
             "mtp.hyper_connection_mixer", None, None, None, steering, luts, self.config,
             self.device, use_combine=False, exact=True,

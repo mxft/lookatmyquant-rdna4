@@ -84,6 +84,18 @@ if TYPE_CHECKING:
 _CG_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
 
 
+def _drop_file_page_cache(path: str | Path) -> None:
+    if hasattr(os, "posix_fadvise"):
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
 def _get_cg_capture_stream(device: torch.device) -> torch.cuda.Stream:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     s = _CG_CAPTURE_STREAMS.get(idx)
@@ -813,10 +825,10 @@ class PackedQwen4MoE:
             self.shared_gu_fused = FusedPackedStage([self.shared_gate, self.shared_up], device)
 
         self.gu_s_in = layer_tensors["exp.gu.s_in"].to(device=device, dtype=torch.float32).contiguous()
-        self.gu_fmt = layer_tensors["exp.gu.fmt"].numpy()
-        self.dn_fmt = layer_tensors["exp.dn.fmt"].numpy()
-        self.gu_slot = layer_tensors["exp.gu.hot_slot" if self.is_split else "exp.gu.slot"].numpy()
-        self.dn_slot = layer_tensors["exp.dn.hot_slot" if self.is_split else "exp.dn.slot"].numpy()
+        self.gu_fmt = layer_tensors["exp.gu.fmt"].numpy().copy()
+        self.dn_fmt = layer_tensors["exp.dn.fmt"].numpy().copy()
+        self.gu_slot = layer_tensors["exp.gu.hot_slot" if self.is_split else "exp.gu.slot"].numpy().copy()
+        self.dn_slot = layer_tensors["exp.dn.hot_slot" if self.is_split else "exp.dn.slot"].numpy().copy()
 
         em = layer_meta["experts"]
 
@@ -1849,9 +1861,9 @@ class Qwen4DecoderLayer:
             self.ple_norm_conv = steering[f"{pref}.ple.norm_conv.weight"].to(device=device, dtype=torch.bfloat16).contiguous()
             self.ple_conv_w = steering[f"{pref}.ple.conv1d.weight"].to(device=device, dtype=torch.bfloat16).contiguous()  # [8192, 1, 4]
             self.ple_conv_w_t = self.ple_conv_w.squeeze(1).transpose(0, 1).contiguous()  # [4, 8192]
-            self.ple_mult = steering[f"{pref}.ple.ple_embedding.layer_multipliers"].cpu().numpy()
-            self.ple_vsizes = steering[f"{pref}.ple.ple_embedding.ngram_heads_vocab_sizes"].cpu().numpy()
-            self.ple_offsets = steering[f"{pref}.ple.ple_embedding.ngram_heads_offsets"].cpu().numpy()
+            self.ple_mult = steering[f"{pref}.ple.ple_embedding.layer_multipliers"].cpu().numpy().copy()
+            self.ple_vsizes = steering[f"{pref}.ple.ple_embedding.ngram_heads_vocab_sizes"].cpu().numpy().copy()
+            self.ple_offsets = steering[f"{pref}.ple.ple_embedding.ngram_heads_offsets"].cpu().numpy().copy()
             self.ple_dilation = cfg.ngram_size
             self.ple_state_len = (cfg.ple_conv_kernel_size - 1) * self.ple_dilation
 
@@ -2421,7 +2433,8 @@ class Qwen4CUDAModel:
 
         luts_raw = st_load_pt(str(self.packed_dir / "luts.safetensors"))
         self.luts = {k: v.to(self.device) for k, v in luts_raw.items()}
-        luts_np = {k: v.cpu().numpy() for k, v in luts_raw.items()}
+        luts_np = {k: v.cpu().numpy().copy() for k, v in luts_raw.items()}
+        del luts_raw
 
         self.steering = st_load_pt(str(self.packed_dir / "steering.safetensors"))
         self._split_routers = SplitRouters(self.steering, self.manifest, self.config.num_hidden_layers)
@@ -2484,6 +2497,8 @@ class Qwen4CUDAModel:
                                 ple_reader=self.ple_reader, cold_store=self.cold_store,
                             ))
                             del lt
+                            if self.device.type == "cuda":
+                                _drop_file_page_cache(self.packed_dir / f"layer_{i:02d}_packed.safetensors")
                 else:
                     for i in range(n_layers):
                         lt = st_load_pt(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
@@ -2492,7 +2507,10 @@ class Qwen4CUDAModel:
                             ple_reader=self.ple_reader, cold_store=self.cold_store,
                         ))
                         del lt
+                        if self.device.type == "cuda":
+                            _drop_file_page_cache(self.packed_dir / f"layer_{i:02d}_packed.safetensors")
                 if self.device.type == "cuda":
+                    _drop_file_page_cache(self.packed_dir / "lm_head_packed.safetensors")
                     torch.cuda.empty_cache()
                 # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
                 self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
@@ -2500,6 +2518,10 @@ class Qwen4CUDAModel:
                 self.final_mixer = Qwen4GatedResidual(
                     "model.language_model.hyper_connection_mixer", None, None, None, self.steering, self.luts, self.config, self.device, use_combine=False
                 )
+                if not self.is_split:
+                    self.steering = {}
+                    if self.device.type == "cuda":
+                        _drop_file_page_cache(self.packed_dir / "steering.safetensors")
 
                 # Precompute RoPE cos/sin table (grows dynamically if seq_len > table_len)
                 rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
