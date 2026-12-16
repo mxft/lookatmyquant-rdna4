@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 from .codec import read_qwen4_mtp_meta
-from .model import Qwen4Cache, Qwen4CUDAModel, Qwen4DecoderLayer, Qwen4GatedResidual, qwen4_rms_norm
+from .model import Qwen4Cache, Qwen4CUDAModel, Qwen4DecoderLayer, Qwen4GatedResidual, _get_cg_capture_stream, qwen4_rms_norm
 
 
 class Qwen4NativeMTPCacheCUDA(Qwen4Cache):
@@ -172,7 +172,7 @@ class Qwen4NativeMTPCUDA:
                 emb_in, hidden_in = tok_emb.contiguous().clone(), h_wide.contiguous().clone()
                 pos_in = torch.full((1,), start, device=self.device, dtype=torch.long)
                 rope_in = torch.full_like(pos_in, rope_start) if image_positions is None else image_positions.clone()
-                side = torch.cuda.Stream(device=self.device)
+                side = _get_cg_capture_stream(self.device)
                 side.wait_stream(torch.cuda.current_stream(self.device))
                 # All writes for a one-token QSA step are idempotent at the same slot.
                 with torch.cuda.stream(side):

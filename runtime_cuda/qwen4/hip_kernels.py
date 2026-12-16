@@ -2191,51 +2191,256 @@ __global__ void qsa_sparse_wmma_kernel(
 // -----------------------------------------------------------------------------
 // 14. Wave32 HIP QSA Group Scorer for T=1 (H=4, D=128, exact lexicographic int64 rank)
 // -----------------------------------------------------------------------------
-__global__ void qsa_score_groups_t1_kernel(
-    const uint16_t* __restrict__ iq,    // [4, 128] bf16
+template <int T_ACT>
+__global__ void qsa_score_groups_tk_kernel(
+    const uint16_t* __restrict__ iq,    // [T_ACT, 4, 128] bf16
     const uint16_t* __restrict__ comp,  // [G, 128] bf16
-    const int32_t* __restrict__ pos_ptr,// [1] int32
-    int64_t* __restrict__ ranks,        // [G] int64
+    const int32_t* __restrict__ pos_ptr,// [T_ACT] int32
+    int64_t* __restrict__ ranks,        // [T_ACT, G] int64
     int G, int gs
 ) {
-    __shared__ float s_q[4][128];
+    __shared__ float s_q[T_ACT][4][128];
     const int tid = threadIdx.x; // 128 threads = 4 waves
-    const int wid = tid >> 5;    // 0..3
-    const int lane = tid & 31;   // 0..31 -> 4 dims per lane
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
     #pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        s_q[h][tid] = bf16_to_f32(iq[h * 128 + tid]);
+    for (int t = 0; t < T_ACT; ++t) {
+        const uint16_t* iqt = iq + static_cast<int64_t>(t) * 512;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            s_q[t][h][tid] = bf16_to_f32(iqt[h * 128 + tid]);
+        }
     }
     __syncthreads();
 
-    const int completed = (pos_ptr[0] + 1) / gs;
     const int g = blockIdx.x * 4 + wid;
     if (g >= G) return;
-
-    if (g >= completed) {
-        if (lane == 0) {
-            int64_t neg_inf_bits = static_cast<int64_t>(static_cast<int32_t>(0xFF800000u));
-            ranks[g] = neg_inf_bits * G + (G - 1 - g);
-        }
-        return;
-    }
 
     const uint2 kv = *reinterpret_cast<const uint2*>(comp + static_cast<int64_t>(g) * 128 + lane * 4);
     float k0 = bf16_to_f32(kv.x & 0xFFFFu), k1 = bf16_to_f32(kv.x >> 16);
     float k2 = bf16_to_f32(kv.y & 0xFFFFu), k3 = bf16_to_f32(kv.y >> 16);
     const int d = lane * 4;
-    float d0 = k0 * s_q[0][d] + k1 * s_q[0][d+1] + k2 * s_q[0][d+2] + k3 * s_q[0][d+3];
-    float d1 = k0 * s_q[1][d] + k1 * s_q[1][d+1] + k2 * s_q[1][d+2] + k3 * s_q[1][d+3];
-    float d2 = k0 * s_q[2][d] + k1 * s_q[2][d+1] + k2 * s_q[2][d+2] + k3 * s_q[2][d+3];
-    float d3 = k0 * s_q[3][d] + k1 * s_q[3][d+1] + k2 * s_q[3][d+2] + k3 * s_q[3][d+3];
-    d0 = wave32_sum(d0);
-    d1 = wave32_sum(d1);
-    d2 = wave32_sum(d2);
-    d3 = wave32_sum(d3);
-    if (lane == 0) {
-        float sc = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
-        int32_t bits = __float_as_int(sc);
-        ranks[g] = static_cast<int64_t>(bits) * G + (G - 1 - g);
+    const int64_t neg_inf_bits = static_cast<int64_t>(static_cast<int32_t>(0xFF800000u));
+
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        const int completed = (pos_ptr[t] + 1) / gs;
+        if (g >= completed) {
+            if (lane == 0) ranks[static_cast<int64_t>(t) * G + g] = neg_inf_bits * G + (G - 1 - g);
+        } else {
+            float d0 = k0 * s_q[t][0][d] + k1 * s_q[t][0][d+1] + k2 * s_q[t][0][d+2] + k3 * s_q[t][0][d+3];
+            float d1 = k0 * s_q[t][1][d] + k1 * s_q[t][1][d+1] + k2 * s_q[t][1][d+2] + k3 * s_q[t][1][d+3];
+            float d2 = k0 * s_q[t][2][d] + k1 * s_q[t][2][d+1] + k2 * s_q[t][2][d+2] + k3 * s_q[t][2][d+3];
+            float d3 = k0 * s_q[t][3][d] + k1 * s_q[t][3][d+1] + k2 * s_q[t][3][d+2] + k3 * s_q[t][3][d+3];
+            d0 = wave32_sum(d0);
+            d1 = wave32_sum(d1);
+            d2 = wave32_sum(d2);
+            d3 = wave32_sum(d3);
+            if (lane == 0) {
+                float sc = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+                int32_t bits = __float_as_int(sc);
+                ranks[static_cast<int64_t>(t) * G + g] = static_cast<int64_t>(bits) * G + (G - 1 - g);
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 14b. Wave32 HIP LM-Head Bucket GEMM + Direct Vocab Scatter (lm5, lm6, lm8; N=2048, T=1..6)
+//      Replaces Triton DenseStageGEMV + torch.cat + index_select(inv_perm)!
+// -----------------------------------------------------------------------------
+template <int T_ACT>
+__global__ void lm5_gemm_scatter_tk_kernel(
+    const float* __restrict__ x_f32,     // [T_ACT, 2048] fp32 (post-RHT)
+    const uint32_t* __restrict__ codes,  // [M, 320] uint32 (64 groups x 5 words = 2048 5-bit weights)
+    const __half* __restrict__ scales,   // [M] fp16
+    const float* __restrict__ lut,       // [32] fp32
+    const int32_t* __restrict__ rows,    // [M] int32 vocab indices
+    float* __restrict__ out,             // [T_ACT, V] fp32
+    int M, int V
+) {
+    __shared__ float s_lut[32];
+    __shared__ float s_w[T_ACT][2];
+    const int tid = threadIdx.x; // 64 threads = 2 waves -> 64 groups x 32 weights = 2048 in ONE pass!
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (tid < 32) s_lut[tid] = lut[tid];
+    __syncthreads();
+
+    const int row = blockIdx.x;
+    if (row >= M) return;
+
+    const uint32_t* p = codes + static_cast<int64_t>(row) * 320 + tid * 5;
+    const uint32_t u0 = __builtin_nontemporal_load(p + 0);
+    const uint32_t u1 = __builtin_nontemporal_load(p + 1);
+    const uint32_t u2 = __builtin_nontemporal_load(p + 2);
+    const uint32_t u3 = __builtin_nontemporal_load(p + 3);
+    const uint32_t u4 = __builtin_nontemporal_load(p + 4);
+
+    // Decode 32 weights ONCE from 5 uint32 words into registers, then dot against all T_ACT tokens!
+    const float w00 = s_lut[u0 & 31u],                       w01 = s_lut[(u0 >> 5) & 31u];
+    const float w02 = s_lut[(u0 >> 10) & 31u],               w03 = s_lut[(u0 >> 15) & 31u];
+    const float w04 = s_lut[(u0 >> 20) & 31u],               w05 = s_lut[(u0 >> 25) & 31u];
+    const float w06 = s_lut[((u0 >> 30) | (u1 << 2)) & 31u], w07 = s_lut[(u1 >> 3) & 31u];
+    const float w08 = s_lut[(u1 >> 8) & 31u],                w09 = s_lut[(u1 >> 13) & 31u];
+    const float w10 = s_lut[(u1 >> 18) & 31u],               w11 = s_lut[(u1 >> 23) & 31u];
+    const float w12 = s_lut[((u1 >> 28) | (u2 << 4)) & 31u], w13 = s_lut[(u2 >> 1) & 31u];
+    const float w14 = s_lut[(u2 >> 6) & 31u],                w15 = s_lut[(u2 >> 11) & 31u];
+    const float w16 = s_lut[(u2 >> 16) & 31u],               w17 = s_lut[(u2 >> 21) & 31u];
+    const float w18 = s_lut[(u2 >> 26) & 31u],               w19 = s_lut[((u2 >> 31) | (u3 << 1)) & 31u];
+    const float w20 = s_lut[(u3 >> 4) & 31u],                w21 = s_lut[(u3 >> 9) & 31u];
+    const float w22 = s_lut[(u3 >> 14) & 31u],               w23 = s_lut[(u3 >> 19) & 31u];
+    const float w24 = s_lut[(u3 >> 24) & 31u],               w25 = s_lut[((u3 >> 29) | (u4 << 3)) & 31u];
+    const float w26 = s_lut[(u4 >> 2) & 31u],                w27 = s_lut[(u4 >> 7) & 31u];
+    const float w28 = s_lut[(u4 >> 12) & 31u],               w29 = s_lut[(u4 >> 17) & 31u];
+    const float w30 = s_lut[(u4 >> 22) & 31u],               w31 = s_lut[(u4 >> 27) & 31u];
+
+    const int col = tid * 32;
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        const float* xt = x_f32 + static_cast<int64_t>(t) * 2048 + col;
+        float4 x0 = *reinterpret_cast<const float4*>(xt + 0);
+        float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+        float a0 = fmaf(w04, x1.x, w00 * x0.x);
+        float a1 = fmaf(w05, x1.y, w01 * x0.y);
+        float a2 = fmaf(w06, x1.z, w02 * x0.z);
+        float a3 = fmaf(w07, x1.w, w03 * x0.w);
+        float4 x2 = *reinterpret_cast<const float4*>(xt + 8);
+        float4 x3 = *reinterpret_cast<const float4*>(xt + 12);
+        a0 = fmaf(w08, x2.x, a0); a1 = fmaf(w09, x2.y, a1); a2 = fmaf(w10, x2.z, a2); a3 = fmaf(w11, x2.w, a3);
+        a0 = fmaf(w12, x3.x, a0); a1 = fmaf(w13, x3.y, a1); a2 = fmaf(w14, x3.z, a2); a3 = fmaf(w15, x3.w, a3);
+        float4 x4 = *reinterpret_cast<const float4*>(xt + 16);
+        float4 x5 = *reinterpret_cast<const float4*>(xt + 20);
+        a0 = fmaf(w16, x4.x, a0); a1 = fmaf(w17, x4.y, a1); a2 = fmaf(w18, x4.z, a2); a3 = fmaf(w19, x4.w, a3);
+        a0 = fmaf(w20, x5.x, a0); a1 = fmaf(w21, x5.y, a1); a2 = fmaf(w22, x5.z, a2); a3 = fmaf(w23, x5.w, a3);
+        float4 x6 = *reinterpret_cast<const float4*>(xt + 24);
+        float4 x7 = *reinterpret_cast<const float4*>(xt + 28);
+        a0 = fmaf(w24, x6.x, a0); a1 = fmaf(w25, x6.y, a1); a2 = fmaf(w26, x6.z, a2); a3 = fmaf(w27, x6.w, a3);
+        a0 = fmaf(w28, x7.x, a0); a1 = fmaf(w29, x7.y, a1); a2 = fmaf(w30, x7.z, a2); a3 = fmaf(w31, x7.w, a3);
+        float s = wave32_sum((a0 + a1) + (a2 + a3));
+        if (lane == 0) s_w[t][wid] = s;
+    }
+    __syncthreads();
+    if (tid < T_ACT) {
+        float val = (s_w[tid][0] + s_w[tid][1]) * __half2float(scales[row]);
+        out[static_cast<int64_t>(tid) * V + rows[row]] = val;
+    }
+}
+
+template <int T_ACT>
+__global__ void lm6_gemm_scatter_tk_kernel(
+    const float* __restrict__ x_f32,     // [T_ACT, 2048] fp32
+    const uint32_t* __restrict__ codes,  // [M, 384] uint32 (128 groups x 3 words = 2048 6-bit weights)
+    const __half* __restrict__ scales,   // [M] fp16
+    const float* __restrict__ lut,       // [64] fp32
+    const int32_t* __restrict__ rows,    // [M] int32
+    float* __restrict__ out,             // [T_ACT, V] fp32
+    int M, int V
+) {
+    __shared__ float s_lut[64];
+    __shared__ float s_w[T_ACT][4];
+    const int tid = threadIdx.x; // 128 threads = 4 waves -> 128 x 16 = 2048 in ONE pass!
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (tid < 64) s_lut[tid] = lut[tid];
+    __syncthreads();
+
+    const int row = blockIdx.x;
+    if (row >= M) return;
+
+    const uint32_t* p = codes + static_cast<int64_t>(row) * 384 + tid * 3;
+    const uint32_t u0 = __builtin_nontemporal_load(p + 0);
+    const uint32_t u1 = __builtin_nontemporal_load(p + 1);
+    const uint32_t u2 = __builtin_nontemporal_load(p + 2);
+
+    const float w00 = s_lut[u0 & 63u],                       w01 = s_lut[(u0 >> 6) & 63u];
+    const float w02 = s_lut[(u0 >> 12) & 63u],               w03 = s_lut[(u0 >> 18) & 63u];
+    const float w04 = s_lut[(u0 >> 24) & 63u],               w05 = s_lut[((u0 >> 30) | (u1 << 2)) & 63u];
+    const float w06 = s_lut[(u1 >> 4) & 63u],                w07 = s_lut[(u1 >> 10) & 63u];
+    const float w08 = s_lut[(u1 >> 16) & 63u],               w09 = s_lut[(u1 >> 22) & 63u];
+    const float w10 = s_lut[((u1 >> 28) | (u2 << 4)) & 63u], w11 = s_lut[(u2 >> 2) & 63u];
+    const float w12 = s_lut[(u2 >> 8) & 63u],                w13 = s_lut[(u2 >> 14) & 63u];
+    const float w14 = s_lut[(u2 >> 20) & 63u],               w15 = s_lut[(u2 >> 26) & 63u];
+
+    const int col = tid * 16;
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        const float* xt = x_f32 + static_cast<int64_t>(t) * 2048 + col;
+        float4 x0 = *reinterpret_cast<const float4*>(xt + 0);
+        float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+        float4 x2 = *reinterpret_cast<const float4*>(xt + 8);
+        float4 x3 = *reinterpret_cast<const float4*>(xt + 12);
+        float a0 = fmaf(w04, x1.x, w00 * x0.x);
+        float a1 = fmaf(w05, x1.y, w01 * x0.y);
+        float a2 = fmaf(w06, x1.z, w02 * x0.z);
+        float a3 = fmaf(w07, x1.w, w03 * x0.w);
+        a0 = fmaf(w08, x2.x, a0); a1 = fmaf(w09, x2.y, a1); a2 = fmaf(w10, x2.z, a2); a3 = fmaf(w11, x2.w, a3);
+        a0 = fmaf(w12, x3.x, a0); a1 = fmaf(w13, x3.y, a1); a2 = fmaf(w14, x3.z, a2); a3 = fmaf(w15, x3.w, a3);
+        float s = wave32_sum((a0 + a1) + (a2 + a3));
+        if (lane == 0) s_w[t][wid] = s;
+    }
+    __syncthreads();
+    if (tid < T_ACT) {
+        float val = ((s_w[tid][0] + s_w[tid][1]) + (s_w[tid][2] + s_w[tid][3])) * __half2float(scales[row]);
+        out[static_cast<int64_t>(tid) * V + rows[row]] = val;
+    }
+}
+
+template <int T_ACT>
+__global__ void lm8_gemm_scatter_tk_kernel(
+    const float* __restrict__ x_f32,     // [T_ACT, 2048] fp32
+    const uint8_t* __restrict__ codes,   // [M, 2048] uint8
+    const __half* __restrict__ scales,   // [M] fp16
+    const float* __restrict__ lut,       // [256] fp32
+    const int32_t* __restrict__ rows,    // [M] int32
+    float* __restrict__ out,             // [T_ACT, V] fp32
+    int M, int V
+) {
+    __shared__ float s_lut[256];
+    __shared__ float s_w[T_ACT][4];
+    const int tid = threadIdx.x; // 128 threads = 4 waves
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    s_lut[tid] = lut[tid];
+    s_lut[tid + 128] = lut[tid + 128];
+    __syncthreads();
+
+    const int row = blockIdx.x;
+    if (row >= M) return;
+
+    int4 wv = load_nt_i4(codes + static_cast<int64_t>(row) * 2048 + tid * 16);
+    uint32_t u0 = static_cast<uint32_t>(wv.x), u1 = static_cast<uint32_t>(wv.y);
+    uint32_t u2 = static_cast<uint32_t>(wv.z), u3 = static_cast<uint32_t>(wv.w);
+    const float w00 = s_lut[u0 & 0xFFu],         w01 = s_lut[(u0 >> 8) & 0xFFu];
+    const float w02 = s_lut[(u0 >> 16) & 0xFFu], w03 = s_lut[u0 >> 24];
+    const float w04 = s_lut[u1 & 0xFFu],         w05 = s_lut[(u1 >> 8) & 0xFFu];
+    const float w06 = s_lut[(u1 >> 16) & 0xFFu], w07 = s_lut[u1 >> 24];
+    const float w08 = s_lut[u2 & 0xFFu],         w09 = s_lut[(u2 >> 8) & 0xFFu];
+    const float w10 = s_lut[(u2 >> 16) & 0xFFu], w11 = s_lut[u2 >> 24];
+    const float w12 = s_lut[u3 & 0xFFu],         w13 = s_lut[(u3 >> 8) & 0xFFu];
+    const float w14 = s_lut[(u3 >> 16) & 0xFFu], w15 = s_lut[u3 >> 24];
+
+    const int col = tid * 16;
+    #pragma unroll
+    for (int t = 0; t < T_ACT; ++t) {
+        const float* xt = x_f32 + static_cast<int64_t>(t) * 2048 + col;
+        float4 x0 = *reinterpret_cast<const float4*>(xt + 0);
+        float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+        float4 x2 = *reinterpret_cast<const float4*>(xt + 8);
+        float4 x3 = *reinterpret_cast<const float4*>(xt + 12);
+        float a0 = fmaf(w04, x1.x, w00 * x0.x);
+        float a1 = fmaf(w05, x1.y, w01 * x0.y);
+        float a2 = fmaf(w06, x1.z, w02 * x0.z);
+        float a3 = fmaf(w07, x1.w, w03 * x0.w);
+        a0 = fmaf(w08, x2.x, a0); a1 = fmaf(w09, x2.y, a1); a2 = fmaf(w10, x2.z, a2); a3 = fmaf(w11, x2.w, a3);
+        a0 = fmaf(w12, x3.x, a0); a1 = fmaf(w13, x3.y, a1); a2 = fmaf(w14, x3.z, a2); a3 = fmaf(w15, x3.w, a3);
+        float s = wave32_sum((a0 + a1) + (a2 + a3));
+        if (lane == 0) s_w[t][wid] = s;
+    }
+    __syncthreads();
+    if (tid < T_ACT) {
+        float val = ((s_w[tid][0] + s_w[tid][1]) + (s_w[tid][2] + s_w[tid][3])) * __half2float(scales[row]);
+        out[static_cast<int64_t>(tid) * V + rows[row]] = val;
     }
 }
 
@@ -3350,15 +3555,64 @@ torch::Tensor launch_qsa_sparse_attn(
 torch::Tensor launch_qsa_score_groups_t1(
     torch::Tensor iq, torch::Tensor comp, torch::Tensor pos_t, int keep, int gs
 ) {
+    int T = iq.size(1);
     int G = comp.size(1);
-    auto ranks = torch::empty({G}, iq.options().dtype(torch::kInt64));
+    auto ranks = torch::empty({T, G}, iq.options().dtype(torch::kInt64));
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
-    qsa_score_groups_t1_kernel<<<(G + 3) / 4, 128, 0, stream>>>(
-        reinterpret_cast<const uint16_t*>(iq.data_ptr()),
-        reinterpret_cast<const uint16_t*>(comp.data_ptr()),
-        pos_t.data_ptr<int32_t>(), ranks.data_ptr<int64_t>(), G, gs);
-    auto top_idx = std::get<1>(ranks.topk(keep, 0, true, true));
-    return top_idx.to(torch::kInt32).view({1, 1, keep});
+    const auto* iqp = reinterpret_cast<const uint16_t*>(iq.data_ptr());
+    const auto* cp = reinterpret_cast<const uint16_t*>(comp.data_ptr());
+    const auto* pp = pos_t.data_ptr<int32_t>();
+    auto* rp = ranks.data_ptr<int64_t>();
+    int grid = (G + 3) / 4;
+    if (T == 1) qsa_score_groups_tk_kernel<1><<<grid, 128, 0, stream>>>(iqp, cp, pp, rp, G, gs);
+    else if (T == 2) qsa_score_groups_tk_kernel<2><<<grid, 128, 0, stream>>>(iqp, cp, pp, rp, G, gs);
+    else if (T == 3) qsa_score_groups_tk_kernel<3><<<grid, 128, 0, stream>>>(iqp, cp, pp, rp, G, gs);
+    else if (T == 4) qsa_score_groups_tk_kernel<4><<<grid, 128, 0, stream>>>(iqp, cp, pp, rp, G, gs);
+    else if (T == 5) qsa_score_groups_tk_kernel<5><<<grid, 128, 0, stream>>>(iqp, cp, pp, rp, G, gs);
+    else if (T == 6) qsa_score_groups_tk_kernel<6><<<grid, 128, 0, stream>>>(iqp, cp, pp, rp, G, gs);
+    auto top_idx = std::get<1>(ranks.topk(keep, -1, true, true));
+    return top_idx.to(torch::kInt32).view({1, T, keep});
+}
+
+void launch_lm_bucket_scatter(
+    torch::Tensor x_f32, torch::Tensor codes, torch::Tensor scales,
+    torch::Tensor lut_f32, torch::Tensor rows_i32, torch::Tensor out_f32, int bits
+) {
+    int T = x_f32.size(0);
+    int M = scales.size(0);
+    int V = out_f32.size(1);
+    hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    const float* xp = x_f32.data_ptr<float>();
+    const __half* sp = reinterpret_cast<const __half*>(scales.data_ptr());
+    const float* lp = lut_f32.data_ptr<float>();
+    const int32_t* rp = rows_i32.data_ptr<int32_t>();
+    float* op = out_f32.data_ptr<float>();
+
+    if (bits == 5) {
+        const auto* cp = reinterpret_cast<const uint32_t*>(codes.data_ptr());
+        if (T == 1) lm5_gemm_scatter_tk_kernel<1><<<M, 64, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 2) lm5_gemm_scatter_tk_kernel<2><<<M, 64, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 3) lm5_gemm_scatter_tk_kernel<3><<<M, 64, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 4) lm5_gemm_scatter_tk_kernel<4><<<M, 64, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 5) lm5_gemm_scatter_tk_kernel<5><<<M, 64, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 6) lm5_gemm_scatter_tk_kernel<6><<<M, 64, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+    } else if (bits == 6) {
+        const auto* cp = reinterpret_cast<const uint32_t*>(codes.data_ptr());
+        if (T == 1) lm6_gemm_scatter_tk_kernel<1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 2) lm6_gemm_scatter_tk_kernel<2><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 3) lm6_gemm_scatter_tk_kernel<3><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 4) lm6_gemm_scatter_tk_kernel<4><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 5) lm6_gemm_scatter_tk_kernel<5><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 6) lm6_gemm_scatter_tk_kernel<6><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+    } else if (bits == 8) {
+        const auto* cp = codes.data_ptr<uint8_t>();
+        if (T == 1) lm8_gemm_scatter_tk_kernel<1><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 2) lm8_gemm_scatter_tk_kernel<2><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 3) lm8_gemm_scatter_tk_kernel<3><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 4) lm8_gemm_scatter_tk_kernel<4><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 5) lm8_gemm_scatter_tk_kernel<5><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+        else if (T == 6) lm8_gemm_scatter_tk_kernel<6><<<M, 128, 0, stream>>>(xp, cp, sp, lp, rp, op, M, V);
+    }
 }
 
 void launch_dequant_trellis_batch(
@@ -3698,6 +3952,9 @@ torch::Tensor launch_qsa_sparse_attn(
     float scale, int kv_mode_id);
 torch::Tensor launch_qsa_score_groups_t1(
     torch::Tensor iq, torch::Tensor comp, torch::Tensor pos_t, int keep, int gs);
+void launch_lm_bucket_scatter(
+    torch::Tensor x_f32, torch::Tensor codes, torch::Tensor scales,
+    torch::Tensor lut_f32, torch::Tensor rows_i32, torch::Tensor out_f32, int bits);
 void launch_dequant_trellis_batch(
     torch::Tensor EIDS, torch::Tensor SLAB_OF, torch::Tensor LOC_OF, torch::Tensor W_out,
     torch::Tensor C0, torch::Tensor S0, torch::Tensor T0,
@@ -3742,6 +3999,7 @@ std::vector<torch::Tensor> plan_moe_chunks_cpp(torch::Tensor counts_gpu, int b_e
                 "launch_dense_q4_attn_t1",
                 "launch_qsa_sparse_attn",
                 "launch_qsa_score_groups_t1",
+                "launch_lm_bucket_scatter",
                 "launch_dequant_trellis_batch",
                 "launch_moe_swiglu_fwht512_bf16",
                 "launch_dequant_int8_to_bf16",

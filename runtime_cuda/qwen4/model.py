@@ -81,6 +81,18 @@ if TYPE_CHECKING:
     from .mtp import Qwen4NativeMTPCacheCUDA, Qwen4NativeMTPCUDA
 
 
+_CG_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_cg_capture_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    s = _CG_CAPTURE_STREAMS.get(idx)
+    if s is None:
+        s = torch.cuda.Stream(device=device)
+        _CG_CAPTURE_STREAMS[idx] = s
+    return s
+
+
 def _fast_rht_in(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     """Warp-shuffle CUDA FWHT on GPU; bit-exact PyTorch fallback on CPU (supports `[T, n]` and `[S, T, n]`)."""
     if x.is_cuda:
@@ -543,9 +555,49 @@ class PackedQwen4LMHead:
                     _flush()
                     self._fast_groups.append({"kind": "single", "bucket": b})
             _flush()
+        self._hip_lm_ready = False
+        self._hip_lm_buckets: list[dict[str, Any]] = []
+        self._hip_lm_s_in: torch.Tensor | None = None
+        if device.type == "cuda" and self.D == 2048 and get_hip_qwen4() is not None:
+            can_hip = all(b["fmt"] in ("fp16", "lm5", "lm6", "lm8") for b in self.buckets)
+            if can_hip:
+                q_s_in = []
+                for b in self.buckets:
+                    entry = dict(b)
+                    entry["rows_i32"] = b["rows"].to(torch.int32).contiguous()
+                    if b["fmt"] != "fp16":
+                        entry["lut_f32"] = b["lut"].to(device=device, dtype=torch.float32).contiguous()
+                        entry["scales_f16"] = b["scales"].to(device=device, dtype=torch.float16).contiguous()
+                        entry["q_idx"] = len(q_s_in)
+                        q_s_in.append(b["s_in"])
+                    self._hip_lm_buckets.append(entry)
+                if q_s_in:
+                    self._hip_lm_s_in = torch.stack(q_s_in, dim=0).contiguous()
+                self._hip_lm_ready = True
         self._cg_argmax_t1: tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor] | None = None
 
     def _forward_fast_t14(self, x2: torch.Tensor, T: int) -> torch.Tensor:
+        if self._hip_lm_ready and 1 <= T <= 6:
+            hip_mod = get_hip_qwen4()
+            if hip_mod is not None:
+                out = torch.empty((T, self.V), dtype=torch.float32, device=x2.device)
+                xr_all = (
+                    _fast_rht_in(x2.unsqueeze(0).expand(self._hip_lm_s_in.shape[0], T, self.D), self._hip_lm_s_in).contiguous()
+                    if self._hip_lm_s_in is not None
+                    else None
+                )
+                for bk in self._hip_lm_buckets:
+                    fmt = bk["fmt"]
+                    if fmt == "fp16":
+                        y_fp = F.linear(x2.to(bk["dense"].dtype), bk["dense"]).float()
+                        out.index_copy_(1, bk["rows"], y_fp)
+                    else:
+                        bits = int(fmt[2:])
+                        hip_mod.launch_lm_bucket_scatter(
+                            xr_all[bk["q_idx"]], bk["codes"], bk["scales_f16"],
+                            bk["lut_f32"], bk["rows_i32"], out, bits,
+                        )
+                return out
         parts = []
         for g in self._fast_groups:
             if g["kind"] == "stage":
@@ -575,7 +627,7 @@ class PackedQwen4LMHead:
             if self._cg_argmax_t1 is None:
                 x_in = torch.empty((1, self.D), dtype=x2.dtype, device=x.device)
                 x_in.copy_(x2)
-                s_cap = torch.cuda.Stream(device=x.device)
+                s_cap = _get_cg_capture_stream(x.device)
                 s_cap.wait_stream(torch.cuda.current_stream(x.device))
                 with torch.cuda.stream(s_cap):
                     for _ in range(2):
@@ -596,7 +648,7 @@ class PackedQwen4LMHead:
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)
         T = int(x2.shape[0])
-        if self._fast_groups and x.is_cuda and T <= 6:
+        if (self._hip_lm_ready or self._fast_groups) and x.is_cuda and T <= 6:
             return self._forward_fast_t14(x2, T).reshape(*orig, self.V)
 
         logits = torch.empty((T, self.V), dtype=torch.float32, device=x.device)
@@ -2576,7 +2628,7 @@ class Qwen4CUDAModel:
                 ple_in = {li: io[f"ple_{li}"] for li in ple_cpu}
 
                 # Warmup 2x on a side stream (ensures Triton kernels & cuBLAS handles are initialized)
-                s_cap = torch.cuda.Stream(device=self.device)
+                s_cap = _get_cg_capture_stream(self.device)
                 s_cap.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(s_cap):
                     for _ in range(2):
@@ -2999,6 +3051,34 @@ def _sampling_probs(logits: torch.Tensor, temp: float, top_p: float, top_k: int)
         # A positive Python temperature can round to zero when dividing in float32.
         lg = lg.double()
         temp = max(temp, torch.finfo(lg.dtype).tiny)
+    if (
+        0 < top_k < lg.shape[-1] - 1
+        and top_k <= 256
+        and lg.dtype == torch.float32
+    ):
+        vals, idx = lg.topk(top_k + 1, dim=-1, largest=True, sorted=True)
+        if bool((vals[..., top_k - 1] > vals[..., top_k]).all()):
+            kv = vals[..., :top_k]
+            ki = idx[..., :top_k]
+            kv = kv - kv[..., :1]
+            kp = F.softmax(kv / temp, dim=-1, dtype=torch.float32)
+            if 0.0 < top_p < 1.0:
+                if bool((kv[..., :-1] > kv[..., 1:]).all()):
+                    kp = kp.masked_fill(kp.cumsum(dim=-1) - kp > top_p, 0.0)
+                    kp = kp / kp.sum(dim=-1, keepdim=True)
+                else:
+                    # Ties inside top_k: fall back to stable full sort on the tiny top_k slice
+                    order = ki.argsort(dim=-1, stable=True)
+                    kp_o = kp.gather(-1, order)
+                    ki_o = ki.gather(-1, order)
+                    ranked, r_idx = kp_o.sort(dim=-1, descending=True, stable=True)
+                    ranked.masked_fill_(ranked.cumsum(dim=-1) - ranked > top_p, 0.0)
+                    ranked.div_(ranked.sum(dim=-1, keepdim=True))
+                    kp = ranked
+                    ki = ki_o.gather(-1, r_idx)
+            probs = torch.zeros_like(lg, dtype=torch.float32)
+            probs.scatter_(-1, ki, kp)
+            return probs
     if 0 < top_k < lg.shape[-1]:
         kth = lg.topk(top_k, dim=-1).values[..., -1:]
         lg = lg.masked_fill(lg < kth, float("-inf"))

@@ -43,7 +43,7 @@ def select_qsa_groups(iq, compressed, pos_t, budget, gs):
     if (
         iq.is_cuda and iq.dtype == torch.bfloat16 and compressed.dtype == torch.bfloat16
         and iq.ndim == 4 and compressed.ndim == 3
-        and iq.shape[0] == 1 and iq.shape[1] == 1 and iq.shape[2] == 4 and iq.shape[3] == 128
+        and iq.shape[0] == 1 and 1 <= iq.shape[1] <= 6 and iq.shape[2] == 4 and iq.shape[3] == 128
         and compressed.shape[0] == 1 and compressed.shape[2] == 128
         and gs > 0 and budget > 0
     ):
