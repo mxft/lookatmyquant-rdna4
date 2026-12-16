@@ -3290,7 +3290,7 @@ def stream_qwen4_cuda(
         )
     else:
         generator = None
-    active_drafter = drafter if (draft_steps > 0 and presence_penalty == 0.0) else None
+    active_drafter = drafter if draft_steps > 0 else None
     wide = getattr(active_drafter, "needs_wide_hidden", False)
     d_kv = active_drafter.make_cache(max_seq=init_cap) if active_drafter is not None else None
     reused = 0
@@ -3392,6 +3392,7 @@ def stream_qwen4_cuda(
                 draft_ids: list[int] = []
                 draft_embs: list[torch.Tensor] = []
                 draft_probs: list[torch.Tensor] = []
+                draft_added: list[int] = []
                 h_d = h_cur
                 t_d = next_id
                 for _ in range(k_d):
@@ -3403,11 +3404,23 @@ def stream_qwen4_cuda(
                         mixed = h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
                     if sampled:
                         # The next native graph replay can overwrite mixed. Keep only the new softmax row.
-                        t_d, q = _sample_and_probs(model.lm_head(mixed)[0, -1], temp, top_p, top_k, generator=generator)
+                        d_logits = model.lm_head(mixed)[0, -1]
+                        if pen_vec is not None:
+                            d_logits = d_logits - pen_vec
+                        t_d, q = _sample_and_probs(d_logits, temp, top_p, top_k, generator=generator)
                         draft_probs.append(q)
                     else:
-                        t_d = model.lm_head.argmax_t1(mixed)
+                        if pen_vec is not None:
+                            t_d = int((model.lm_head(mixed)[0, -1] - pen_vec).argmax().item())
+                        else:
+                            t_d = model.lm_head.argmax_t1(mixed)
                     draft_ids.append(t_d)
+                    if pen_vec is not None and t_d not in seen_ids and t_d not in draft_added:
+                        pen_vec[t_d] = presence_penalty
+                        draft_added.append(t_d)
+                if pen_vec is not None and draft_added:
+                    for tid in draft_added:
+                        pen_vec[tid] = 0.0
 
                 start_pos = cache.seen_tokens
                 prev_ple_ctx = {li: ctx.copy() for li, ctx in cache.ple_ctx.items()} if cache.ple_ctx else None
@@ -3421,8 +3434,18 @@ def stream_qwen4_cuda(
                 )
                 verify_calls += 1
 
+                if pen_vec is not None:
+                    v_row_logits = v_logits[0] - pen_vec.unsqueeze(0)
+                    step_added: set[int] = set()
+                    for j, d_id in enumerate(draft_ids):
+                        if d_id not in seen_ids and d_id not in step_added:
+                            step_added.add(d_id)
+                            v_row_logits[j + 1 :, d_id] -= presence_penalty
+                else:
+                    v_row_logits = v_logits[0]
+
                 if sampled:
-                    target_probs = _sampling_probs(v_logits[0], temp, top_p, top_k)
+                    target_probs = _sampling_probs(v_row_logits, temp, top_p, top_k)
                     accepted, n_match = _verify_sampled(
                         v_in[0, 1:].to(model.device, non_blocking=True),
                         torch.stack(draft_probs), target_probs, generator=generator,
@@ -3431,7 +3454,7 @@ def stream_qwen4_cuda(
                     accepted = []
                     n_match = 0
                     for j in range(k_d):
-                        tgt = int(v_logits[0, j].argmax().item())
+                        tgt = int(v_row_logits[j].argmax().item())
                         if tgt == draft_ids[j]:
                             accepted.append(tgt)
                             n_match += 1
@@ -3440,13 +3463,16 @@ def stream_qwen4_cuda(
                             break
                     else:
                         if generated + len(accepted) < max_tokens:
-                            bonus = int(v_logits[0, k_d].argmax().item())
+                            bonus = int(v_row_logits[k_d].argmax().item())
                             accepted.append(bonus)
 
                 emit = []
                 hit_eos = False
                 for tid in accepted:
                     emit.append(tid)
+                    if pen_vec is not None and tid not in seen_ids:
+                        seen_ids.add(tid)
+                        pen_vec[tid] = presence_penalty
                     generated += 1
                     decode_tokens += 1
                     next_id = tid
