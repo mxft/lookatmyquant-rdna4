@@ -3,8 +3,9 @@ param(
     [string]$Prompt = "",
     [ValidateSet("chat", "generate", "serve", "info")]
     [string]$Command = "chat",
-    [string]$ModelDir = "/home/maxxoft/models/Qwen4-35B-A3B-LookAtMyQuant-11.8GB",
-    [string]$MtpDir = "/home/maxxoft/models/Qwen4-35B-A3B-LookAtMyQuant-mtp",
+    [string]$ModelDir = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB",
+    [string]$MtpDir = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp",
+    [string]$Venv = '$HOME/lamq-rocm-venv',
     [string]$GlobalKv = "auto",
     [int]$PleRamMb = 8192,
     [int]$MaxTokens = 1024,
@@ -31,5 +32,5 @@ if ($Stats -and $Command -in @("generate", "chat")) { $argsList += "--stats" }
 if ($ExtraArgs) { $argsList += $ExtraArgs }
 
 $escaped = ($argsList | ForEach-Object { "'" + ($_ -replace "'", "'\''") + "'" }) -join " "
-$cmd = 'export HSA_ENABLE_DXG_DETECTION=1 PYTORCH_ROCM_ARCH=gfx1201 LAMQ_QWEN4_HOST_KV_STAGED=1 HF_HUB_OFFLINE=1; source "$HOME/lamq-rocm-venv/bin/activate"; lamq ' + $escaped
+$cmd = "export HSA_ENABLE_DXG_DETECTION=1 PYTORCH_ROCM_ARCH=gfx1201 LAMQ_QWEN4_HOST_KV_STAGED=1; source `"$Venv/bin/activate`"; lamq " + $escaped
 wsl.exe -e bash -c $cmd

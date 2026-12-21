@@ -1,4 +1,24 @@
-# LookAtMyQuant
+# LookAtMyQuant — AMD RDNA 4 (ROCm / HIP) Fork
+
+> **What this is:** A community fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant) with native **AMD RDNA 4 (`gfx1201`) Wave32 HIP, WMMA, and OCP FP8** kernels for running **`Qwen4-35B-A3B`** (11.8 GB quant + 357 MB native 3-bit MTP drafter) at **104–136 tok/s** with up to **200k context** inside a single **16 GB consumer AMD GPU**.
+
+### Who this is useful for
+
+- **RX 9070 / RX 9070 XT (`gfx1201`, 16 GB VRAM) owners** on Linux or Windows + WSL2 who want to run a near-full-precision 35B MoE model locally instead of hitting stock ROCm's ~30–58 tok/s decode, 8-minute 200k prefills, and VRAM/RAM leaks.
+- **Local coding-agent users** (OpenCode, Claude Code, Codex CLI, etc.) who want a drop-in OpenAI/Anthropic-compatible local server (`lamq serve`) with fast 100k–200k prompt prefill (20–53 s), native speculative decoding, and `--presence-penalty` anti-loop support.
+- **ROCm / HIP kernel developers** looking for practical `gfx1201` reference code: modular Wave32 HIP kernels, `gfx12` hardware WMMA sparse attention, direct `hipBLASLt` strided-batched OCP FP8 E4M3 GEMMs, register-resident GatedDeltaNet, and zero-leak HIP graph capture.
+
+### RDNA 4 highlights (`RX 9070 XT`, `Qwen4-35B-A3B-11.8GB` + native 3-bit MTP)
+
+- **Decode:** **123–137 tok/s** greedy MTP · **104–113 tok/s** sampled MTP (`temp=1.0, pp=0.8`) · **81–84 tok/s** plain · **78–85 tok/s** at 100k–202k context
+- **Prefill:** **20.1 s (4,974 tok/s)** at 100k ctx · **53.3 s (3,790 tok/s)** at 202k ctx (**9.3×** faster than stock ROCm)
+- **Memory & load:** **12.35 GB** resident VRAM with MTP loaded (**0.00 MB/turn** leak), **~10 GB** host RSS, **3.6–4.5 s** warm load (**11–13×** faster)
+
+Jump straight to **[AMD RDNA 4 setup, benchmarks & architecture](#amd-rdna-4--rocm-gpus-rx-9070-xt-gfx1201)**, or read the original upstream documentation below.
+
+---
+
+## Upstream LookAtMyQuant overview
 
 LookAtMyQuant is a quantization compiler and multi-platform runtime for Apple Silicon (MLX), NVIDIA GPUs (CUDA), AMD RDNA 4 GPUs (ROCm/HIP), and iOS/macOS (Swift). The compiler measures how much compressing each stored piece of a model hurts its output — measured by Kullback–Leibler (KL) divergence from the full-precision model — then picks a code for each piece so the whole model fits a size budget with the least damage. On Gemma 4 E2B, this cuts KL divergence 12× below `Q4_K_M` at the same file size; across larger models, it fits a 26.4B mixture-of-experts (MoE) model into 3.9 GB of phone memory, drives bit-exact 4-bit speculative decoding past 368 tok/s on an Apple M5 Max and 1,175 tok/s on an H100, and runs 0.39–4.5 GB local deception monitors.
 
@@ -269,11 +289,19 @@ Stock `runtime_cuda` assumes NVIDIA Warp32/CUDA-graph behavior, fast Triton indi
    - GatedDeltaNet prefill uses an Infinity-Cache-tiled 3-stage Chunkwise WY Triton pipeline (`T_sub=512, C=32`, BF16 intermediates + FP32 triangular inversion, `cos = 0.999999`).
 4. **ROCm stability, zero-leak HIP graph capture, and fast loading (`inkling/`, `codec.py`, `model.py`, `mtp.py`):**
    - Shares both a single `torch.cuda.graph_pool_handle()` **and** a single persistent `_get_cg_capture_stream()` across `Qwen4CUDAModel` and `Qwen4NativeMTPCUDA`, eliminating PyTorch ROCm's **76 MiB/stream `rocBLAS` workspace leak** (`0.00 MB` leak verified across 16 consecutive MTP runs) and reclaiming prefill scratch buffers automatically before decode.
-   - Replaces `PLETableReader`'s 6.3 GB Python `bytearray` → `bytes` copy with zero-copy `mmap` + a non-blocking post-load sequential page-cache warmer, stages weight transfers through a 64 MB pinned bounce buffer (`17.44 GB/s` vs `0.44 GB/s` unpinned on WSL2 DXG), and adds `--presence-penalty` to `lamq serve`.
+   - Replaces `PLETableReader`'s 6.3 GB Python `bytearray` → `bytes` copy with zero-copy `mmap` + a non-blocking post-load sequential page-cache warmer, fixes a **12 GB host RAM `mmap` retention leak** in safetensors metadata loading (`.numpy().copy()` + `POSIX_FADV_DONTNEED`, cutting `lamq serve` RSS from `25.4 GB → 10.0 GB`), stages weight transfers through a 64 MB pinned bounce buffer (`17.44 GB/s` vs `0.44 GB/s` unpinned on WSL2 DXG), and adds `--presence-penalty` to `lamq serve`.
 
-#### Running on RDNA 4 (ROCm / WSL2)
+#### Running on RDNA 4 (ROCm / WSL2 or Linux)
 
-Export the ROCm/gfx1201 environment variables (setting `LAMQ_QWEN4_HOST_KV_STAGED=1` on WSL2 where UVA mapped host memory is unavailable):
+Install from this fork inside a Python environment with PyTorch ROCm (`gfx1201`) installed:
+
+```bash
+pip install -e ".[cuda]"
+# or directly from GitHub:
+pip install "lookatmyquant[cuda] @ git+https://github.com/mxft/lookatmyquant-rdna4.git"
+```
+
+Export the ROCm/gfx1201 environment variables (`HSA_ENABLE_DXG_DETECTION=1` and `LAMQ_QWEN4_HOST_KV_STAGED=1` are required on WSL2 where UVA mapped host memory is unavailable):
 
 ```bash
 export HSA_ENABLE_DXG_DETECTION=1
